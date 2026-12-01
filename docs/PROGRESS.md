@@ -450,3 +450,15 @@ Template:
   - A "without Liber" line for every past request on the chart would need the message estimate as sent, recorded on the request path.
   - Claude Code's own meter may count the client's full conversation rather than what Liber sent. Not checked.
 - Next step: owner reviews ADR 0019 and tries the meter on a live session.
+
+## 2026-12-01 — ADR 0020 drafted: suggested plans (Proposed, not built)
+- Asked by the owner after v1: what to build next. The finding: §6's "propose a plan in the dashboard" at the threshold was never built. The threshold only records a share of the window, and auto-apply needs a version the user already made. So every compaction is manual.
+- Drafted [ADR 0020](decisions/0020-suggested-plans.md):
+  - Liber proposes a summary of the oldest part of the live region, keeping the last 3 exchanges as they are. It only covers ranges the worker has summarized, and only when it saves at least 10,000 tokens and 10% per request.
+  - The proposal is a dry run of `create`, so it passes the same checks.
+  - It's shown on the session page, as a marker on the session list (10 most recent sessions), and by `liber plan suggest`.
+  - Two ways to accept it: "apply when the cache has expired" (the idle break point, no extra cache cost) or "apply at the next turn".
+  - Nothing is stored and nothing is applied automatically. The threshold becomes a marker of urgency, since 70% of a 1M window is 700k tokens and the dogfooding chats ran at about 100k.
+- Open questions for the owner are listed in the ADR: exchanges or a token budget to keep; the default button; whether opt-in auto-apply should create the suggested version; the threshold for 1M windows; Claude Code's own compaction.
+- No code changed. make check: pass (docs only).
+- Next step: owner decides ADR 0020 and its open questions; then build it.
