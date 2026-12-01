@@ -556,3 +556,32 @@ Template:
 - **The library (question 2) had no recommendation in the draft.** At acceptance it was set to the official MCP Python SDK through its low-level server API, with a hand-written server as the fallback. This is flagged in the ADR for the owner to confirm before the recall build.
 - ARCHITECTURE.md: D3 now says recall goes through an MCP tool (accepted, not built yet), and §14's v2 line points at ADRs 0021 and 0022.
 - Next step (owner asked for it): build ADR 0022. Then ADR 0021.
+
+## 2026-12-01 — ADR 0022 built: deferred tools out of h_0
+- Done:
+  - **`session/chain.py`:** `is_deferred` and `up_front_tools`, the one definition of "up-front". `root_hash` hashes only up-front tools, so a chat in which the model loads a deferred tool (an MCP tool through ToolSearch, or one of Claude Code's own) stays one session, with the same item ids and its plan.
+  - **`model/anthropic.py`:** `RecentRequests.find` (ADR 0007) matches a conversation's previous request by up-front tools too. The request after a tool load therefore reuses the previous parse instead of a full one; a wrong match can only cost hashing.
+  - **Docs:** h_0 comments in `store.py` and `anthropic.py`; ARCHITECTURE.md D7; an implementation note in ADR 0022.
+- Tests:
+  - `tests/test_chain.py`, with tool shapes modeled on the 2026-12-01 recordings:
+    - a load keeps the session, branch and item ids, and a plan made before still applies;
+    - a deferred tool's definition change doesn't split;
+    - an up-front change, and a tool moving between up-front and deferred, still do;
+    - `parse` reuse works across a load;
+    - only `defer_loading: true` defers a tool (`"true"`, `1`, `null`, missing and non-dicts don't);
+    - missing or odd `tools` hash like no tools;
+    - a chat stored before the change starts a new session once, then stays.
+  - `tests/test_model_anthropic.py`:
+    - `find` works across a load, but not after an up-front change;
+    - missing and empty `tools` are treated alike.
+- Review: independent reviewer run. No must-fix. Should-fix, all done:
+  - the up-front rule was defined twice (`find`'s safety depends on it matching `root_hash`);
+  - the ADR didn't mention the `find` change;
+  - edge-case tests;
+  - a test for the one-time new session.
+- make check: pass
+- Open issues / proposed follow-ups (owner to decide):
+  - `find` rebuilds the up-front tool lists on every call. That's small; precompute it per entry if p95 says so.
+  - `find` compares the raw `system`, so after a client update mid-chat (ADR 0018) one request re-parses fully. That's harmless and pre-existing.
+  - Confirm on a real recorded chat that Claude Code merges the `ToolSearch` round into the next tool round (ADR 0022 Context).
+- Next step: owner merges #31, then this PR. Then ADR 0021 (recall) step 1, after the owner confirms the MCP library choice.

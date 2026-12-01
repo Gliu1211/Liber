@@ -138,6 +138,15 @@ def is_deferred(tool: Any) -> bool:
     return isinstance(tool, dict) and tool.get("defer_loading") is True
 
 
+def up_front_tools(tools: Any) -> list[Any]:
+    """The tools the model sees from the start: all but the deferred ones (ADR 0022).
+
+    The one definition of "up-front", shared by root_hash and RecentRequests.find, which relies
+    on equal up-front tools meaning an equal h_0.
+    """
+    return [tool for tool in tools if not is_deferred(tool)] if isinstance(tools, list) else []
+
+
 def root_hash(system: Any, tools: Any) -> str:
     """h_0: the system prompt and up-front tool definitions a conversation starts from.
 
@@ -152,8 +161,7 @@ def root_hash(system: Any, tools: Any) -> str:
     if blocks:
         blocks = [without_client_header(blocks[0]), *blocks[1:]]
     system_blocks = [without_cache_control(block) for block in blocks]
-    up_front = [tool for tool in tools if not is_deferred(tool)] if isinstance(tools, list) else []
-    tool_definitions = [without_cache_control(tool) for tool in up_front]
+    tool_definitions = [without_cache_control(tool) for tool in up_front_tools(tools)]
     return sha256_hex(canonical_json({"system": system_blocks, "tools": tool_definitions}))
 
 

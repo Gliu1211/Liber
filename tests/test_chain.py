@@ -563,3 +563,42 @@ def test_parse_reuses_the_previous_request_across_a_deferred_tool_load() -> None
     assert reused.root_hash == previous.root_hash
     assert reused.chain_hashes == parse(after_the_tool_load()).chain_hashes
     assert reused.messages[:3] == previous.messages
+
+
+@pytest.mark.parametrize(
+    ("tool", "deferred"),
+    [
+        ({"name": "x", "defer_loading": True}, True),
+        ({"name": "x", "defer_loading": False}, False),
+        ({"name": "x", "defer_loading": "true"}, False),  # only the JSON value true defers
+        ({"name": "x", "defer_loading": 1}, False),
+        ({"name": "x", "defer_loading": None}, False),
+        ({"name": "x"}, False),
+        ("not a tool object", False),
+    ],
+)
+def test_only_defer_loading_true_defers_a_tool(tool: Any, deferred: bool) -> None:
+    assert chain.is_deferred(tool) is deferred
+
+
+@pytest.mark.parametrize("tools", [None, [], "not a list", {"name": "x"}])
+def test_missing_or_odd_tools_hash_like_no_tools(tools: Any) -> None:
+    assert chain.up_front_tools(tools) == []
+    assert chain.root_hash("You are Claude Code.", tools) == chain.root_hash("You are Claude Code.", [])
+
+
+async def test_chats_stored_before_this_change_start_a_new_session_once(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0022's one-time cost: an old session's h_0 included its deferred tools."""
+    monkeypatch.setattr(chain, "is_deferred", lambda tool: False)  # the hashing before ADR 0022
+    old = await see(store, before_the_tool_load())
+    monkeypatch.undo()
+
+    first_after = await see(store, after_the_tool_load())
+    next_turn = after_the_tool_load()
+    next_turn["messages"] += [{"role": "assistant", "content": "a3"}, {"role": "user", "content": "u4"}]
+    second_after = await see(store, next_turn)
+
+    assert first_after.new_session and first_after.session_id != old.session_id
+    assert second_after.session_id == first_after.session_id and not second_after.new_session

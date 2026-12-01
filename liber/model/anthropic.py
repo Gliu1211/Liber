@@ -85,11 +85,6 @@ class ParsedRequest:
         return [frame.chain_hash for frame in self.messages]
 
 
-def up_front_tools(tools: Any) -> list[Any]:
-    """The tools the model sees from the start: all but those marked deferred (ADR 0022)."""
-    return [tool for tool in tools if not chain.is_deferred(tool)] if isinstance(tools, list) else []
-
-
 class RecentRequests:
     """The latest parsed request of each of the last few conversations, for parse(previous=...).
 
@@ -114,13 +109,13 @@ class RecentRequests:
         messages = request.get("messages") if isinstance(request, dict) else None
         if not isinstance(messages, list) or not messages:
             return None
-        tools = up_front_tools(request.get("tools"))
+        tools = chain.up_front_tools(request.get("tools"))
         for entry in self.entries:
             earlier = entry.original
             if (
                 earlier["messages"][0] == messages[0]
                 and earlier.get("system") == request.get("system")
-                and up_front_tools(earlier.get("tools")) == tools
+                and chain.up_front_tools(earlier.get("tools")) == tools
             ):
                 return entry
         return None

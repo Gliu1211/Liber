@@ -397,3 +397,12 @@ def test_recent_requests_finds_the_conversation_across_a_deferred_tool_load() ->
     reused = parse(after_load, previous=first_turn)
     assert reused.messages[0] == first_turn.messages[0]
     assert reused.chain_hashes == parse(after_load).chain_hashes
+
+
+def test_recent_requests_treats_missing_and_empty_tools_alike() -> None:
+    recent = RecentRequests()
+    without_tools = parse(conversation("hi"))  # no "tools" key at all
+    recent.remember(without_tools)
+
+    assert recent.find({**conversation("hi", "hello", "more"), "tools": []}) is without_tools
+    assert recent.find({**conversation("hi", "hello", "more"), "tools": None}) is without_tools
