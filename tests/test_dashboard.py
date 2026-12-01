@@ -13,9 +13,10 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from liber.dashboard import views
+from liber.dashboard import routes, views
 from liber.model.anthropic import parse
 from liber.plan import commands, versions
+from liber.plan.policy import PlanPolicy
 from liber.session.store import Store
 from tests.helpers import FakeModel, FakeUpstream, recorded, summarize_now
 
@@ -60,7 +61,9 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
         yield client
 
 
-async def a_session(app: FastAPI, client: httpx.AsyncClient, upstream: FakeUpstream, summarized: bool = True) -> str:
+async def a_session(
+    app: FastAPI, client: httpx.AsyncClient, upstream: FakeUpstream, summarized: bool = True, turns: list[str] = TURNS
+) -> str:
     """A recorded session (two requests, with usage), its exchanges summarized by the worker."""
     usages = iter([reply_with_usage(1200, 0, 1100), reply_with_usage(40, 1100, 300)])
 
@@ -68,12 +71,12 @@ async def a_session(app: FastAPI, client: httpx.AsyncClient, upstream: FakeUpstr
         return httpx.Response(200, json=next(usages))
 
     upstream.handler = handler
-    for turns in (TURNS[:3], TURNS):
-        await client.post("/v1/messages", content=json.dumps(conversation(turns)).encode())
+    for sent in (turns[:3], turns):
+        await client.post("/v1/messages", content=json.dumps(conversation(sent)).encode())
     [*_, last] = await recorded(app)
     assert last.session_id is not None
     if summarized:
-        await summarize_now(app.state.store, last.session_id, parse(conversation()))
+        await summarize_now(app.state.store, last.session_id, parse(conversation(turns)))
     return last.session_id
 
 
@@ -274,6 +277,96 @@ async def test_the_session_list_handles_failed_requests_and_unknown_models(
     assert len(contexts) == 2
     assert any("no usage yet" in c for c in contexts)  # its only request has no usage
     assert any("2.0k tokens" in c and "window unknown for <code>some-other-model</code>" in c for c in contexts)
+
+
+def with_small_suggestions(app: FastAPI) -> None:
+    """Suggestion rules for the tests' small conversation (the defaults are for real chats)."""
+    small = {"suggest_keep_tokens": 100, "suggest_min_saving_tokens": 50, "suggest_min_saving_share": 0.0}
+    app.state.settings = app.state.settings.model_copy(update=small)
+
+
+async def test_the_session_page_suggests_a_plan_and_accepting_it_creates_the_version(
+    app: FastAPI, client: httpx.AsyncClient, upstream: FakeUpstream
+) -> None:
+    """docs/decisions/0020: a suggested summary with its preview, accepted with one click."""
+    session = await a_session(app, client, upstream)
+    without = await client.get(f"/liber/sessions/{session}")
+    # With the default rules (20,000 tokens kept) this small chat is all kept: the page says why there's none.
+    assert "No suggested plan: nothing old enough to summarize (the newest" in without.text
+
+    with_small_suggestions(app)
+    page = await client.get(f"/liber/sessions/{session}")
+    listing = await client.get("/liber/")
+
+    # Kept: the turn in progress and the newest exchange (messages 2-3); summarized: messages 0-1.
+    assert "Suggested: summarize messages 0-1 (1 exchange(s))" in page.text and "tokens per request" in page.text
+    # Below the threshold, applying after a break (no extra cache cost) comes first.
+    buttons = re.findall(r'<button name="when" value="(\w+)"( class="primary")?>', page.text)
+    assert buttons == [("idle", ' class="primary"'), ("now", "")]
+    assert "plan suggested</a>: saves ~" in listing.text
+
+    accepted = await client.post(
+        f"/liber/sessions/{session}/suggestion", data={"when": "idle", "through": "1"}, headers=HX
+    )
+    state = await versions.load_state(app.state.store, session)
+    assert state.pending is not None and state.pending.number == 1 and not state.apply_requested
+    assert "after a break of over 5 minutes" in accepted.text
+    assert "No suggested plan: plan version 1 is pending" in accepted.text
+
+    again = await client.post(f"/liber/sessions/{session}/suggestion", data={"when": "now", "through": "1"}, headers=HX)
+    unclear = await client.post(
+        f"/liber/sessions/{session}/suggestion", data={"when": "soon", "through": "1"}, headers=HX
+    )
+    assert 'class="error"' in again.text and "is pending now" in again.text  # a stale page is refused
+    assert "choose when to apply the suggested plan" in unclear.text
+    assert (await versions.load_state(app.state.store, session)).pending == state.pending
+
+
+async def test_a_chat_past_its_models_threshold_is_marked_and_applies_at_the_next_turn_first(
+    app: FastAPI, client: httpx.AsyncClient, upstream: FakeUpstream
+) -> None:
+    session = await a_session(app, client, upstream)
+    with_small_suggestions(app)
+    # A tiny threshold for this model: its 1,440-token request is past 0.1% of the 1M window.
+    app.state.plan_policy = PlanPolicy(thresholds={"claude-opus-5": 0.001})
+
+    listing = await client.get("/liber/")
+    page = await client.get(f"/liber/sessions/{session}")
+    accepted = await client.post(
+        f"/liber/sessions/{session}/suggestion", data={"when": "now", "through": "1"}, headers=HX
+    )
+
+    assert 'class="error over">over 0%' in listing.text
+    assert "past its model&#39;s threshold" in page.text
+    buttons = re.findall(r'<button name="when" value="(\w+)"( class="primary")?>', page.text)
+    assert buttons == [("now", ' class="primary"'), ("idle", "")]
+    assert "will be applied" in accepted.text
+    assert (await versions.load_state(app.state.store, session)).apply_requested
+
+
+async def test_the_session_list_works_out_suggestions_for_recent_sessions_only(
+    app: FastAPI, client: httpx.AsyncClient, upstream: FakeUpstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await a_session(app, client, upstream)
+    newer = await a_session(app, client, upstream, turns=[text + " (newer)" for text in TURNS])
+    with_small_suggestions(app)
+    monkeypatch.setattr(routes, "SUGGESTED_ON_LIST", 1)
+
+    listing = await client.get("/liber/")
+
+    assert listing.text.count("plan suggested</a>") == 1
+    assert f'<a href="/liber/sessions/{newer}">plan suggested</a>' in listing.text
+
+
+async def test_accepting_a_suggestion_needs_the_dashboard_page(client: httpx.AsyncClient) -> None:
+    no_htmx = await client.post("/liber/sessions/s/suggestion", data={"when": "now", "through": "1"})
+    other_site = await client.post(
+        "/liber/sessions/s/suggestion",
+        data={"when": "now", "through": "1"},
+        headers={**HX, "Origin": "https://evil.example"},
+    )
+
+    assert no_htmx.status_code == other_site.status_code == 403
 
 
 async def test_every_action_goes_through_the_cli_plan_code(

@@ -6,6 +6,7 @@ upstream. Later sessions add the context-window threshold and the pricing table 
 """
 
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -62,6 +63,29 @@ DEFAULT_PRICING = {
 }
 
 
+# §6 threshold, per model (owner, 2026-12-01; docs/decisions/0020): the share of the model's
+# context window past which a chat is marked urgent, and past which LIBER_THRESHOLD_AUTO_APPLY (if
+# on) applies the suggested plan. 0.7 for 200k windows (140k tokens); 0.2 for 1M windows (200k
+# tokens, about where a 200k model would stop). Starting points. Keys are model id prefixes, the
+# longest matching one is used (the windows are in plan/policy.CONTEXT_WINDOWS); LIBER_CONTEXT_THRESHOLDS
+# (JSON) replaces the table, and LIBER_CONTEXT_THRESHOLD covers a model with a window but no entry.
+DEFAULT_CONTEXT_THRESHOLDS = {
+    "claude-haiku-4-5": 0.7,
+    "claude-fable-5": 0.2,
+    "claude-mythos-5": 0.2,
+    "claude-opus-5": 0.2,
+    "claude-opus-4-8": 0.2,
+    "claude-opus-4-7": 0.2,
+    "claude-opus-4-6": 0.2,
+    "claude-sonnet-5": 0.2,
+    "claude-sonnet-4-6": 0.2,
+    "claude-haiku-5-5": 0.2,
+}
+
+
+Share = Annotated[float, Field(gt=0, le=1)]  # a share of the context window
+
+
 def _default_data_dir() -> Path:
     return Path.home() / ".liber"
 
@@ -99,10 +123,21 @@ class Settings(BaseSettings):
     # §6 break points (plan/policy.py). Idle: a pending plan version is applied on the next new
     # turn once the conversation was idle longer than the provider's prompt-cache lifetime.
     idle_apply_seconds: float = Field(default=300.0, gt=0)
-    # Threshold: requests filling more than this share of the model's context window are flagged;
-    # with threshold_auto_apply, they also apply the pending version (v1: off).
+    # Threshold: requests filling more than their model's share of the context window are flagged
+    # (context_thresholds, per model; context_threshold for a model with a window but no entry).
+    # With threshold_auto_apply (v1: off), the worker creates the suggested plan for a chat past it
+    # and asks for it to be applied, and a pending version is applied there (docs/decisions/0020).
     context_threshold: float = Field(default=0.7, gt=0, le=1)
+    context_thresholds: dict[str, Share] = Field(default_factory=lambda: dict(DEFAULT_CONTEXT_THRESHOLDS))
     threshold_auto_apply: bool = False
+
+    # Suggested plans (docs/decisions/0020; starting points, to tune while dogfooding). Keep the
+    # newest turns as they are until they hold this many tokens (estimated, thinking not counted).
+    suggest_keep_tokens: int = Field(default=20_000, ge=0)
+    # Suggest only a plan that saves at least this many tokens per request, and at least this
+    # share of the latest request's size: a small saving isn't worth a cache restart.
+    suggest_min_saving_tokens: int = Field(default=10_000, ge=0)
+    suggest_min_saving_share: float = Field(default=0.10, ge=0, le=1)
 
     # Prices for plan cost estimates (plan/cost.py); see DEFAULT_PRICING.
     pricing: dict[str, ModelPrice] = Field(default_factory=lambda: dict(DEFAULT_PRICING))

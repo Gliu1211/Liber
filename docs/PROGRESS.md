@@ -462,3 +462,52 @@ Template:
 - Open questions for the owner are listed in the ADR: exchanges or a token budget to keep; the default button; whether opt-in auto-apply should create the suggested version; the threshold for 1M windows; Claude Code's own compaction.
 - No code changed. make check: pass (docs only).
 - Next step: owner decides ADR 0020 and its open questions; then build it.
+
+## 2026-12-01 — Suggested plans and per-model thresholds built (ADR 0020, Proposed)
+- Owner's answers to ADR 0020's open questions (2026-12-01), recorded in the ADR:
+  1. keep a token budget, not a count of exchanges;
+  2. below the threshold, apply when the cache has expired;
+  3. opt-in auto-apply creates the suggested plan;
+  4. thresholds are set per model;
+  5. Liber's reductions putting off Claude Code's own compaction is wanted.
+- Done:
+  - **`plan/suggest.py`:** the suggestion is worked out on demand, and nothing is stored.
+    - It keeps the turn in progress and the newest completed exchanges until they hold `LIBER_SUGGEST_KEEP_TOKENS` (20,000; whole exchanges, thinking not counted).
+    - It summarizes from the live region's start as far as the worker has written summaries (and notes, with carry_forward_reasoning).
+    - It's built by `commands.checked_operations`, which was split out of `create_now`, so it's a dry run of `create`, with every check, in an ordinary read.
+    - It's suggested only if the saving is at least `LIBER_SUGGEST_MIN_SAVING_TOKENS` (10,000) and `LIBER_SUGGEST_MIN_SAVING_SHARE` (10%) of the latest request's API count.
+    - There's none while a version is pending. When there's none, `NoSuggestion` says why.
+    - `accept` is `create`, plus `apply` for "at the next turn".
+  - **Per-model thresholds:** `LIBER_CONTEXT_THRESHOLDS` (0.7 for 200k windows, 0.2 for 1M windows), with `LIBER_CONTEXT_THRESHOLD` as the fallback. `policy.threshold_for` serves the request path's break point (now given the model) and the dashboard. `policy.plan_policy(settings)` builds the policy for the app, the CLI and the dashboard.
+  - **Worker:** with `LIBER_THRESHOLD_AUTO_APPLY`, after each job it creates and applies the suggested plan for a chat past its threshold, by the latest request's API count (`apply_suggestion`; logs `plan_suggested_and_applied`). Off by default.
+  - **Dashboard:**
+    - a suggestion box with its §6 preview and two buttons (`POST /liber/sessions/{id}/suggestion`, same guards as the other actions). "Apply when the cache has expired" comes first below the threshold, "Apply at the next turn" past it;
+    - a "No suggested plan: …" line saying why when there's none;
+    - on the session list, "plan suggested" for the 10 most recently used sessions, and "over N%" past the model's threshold (the context meter now knows the threshold).
+  - **CLI:** `liber plan suggest --session S`.
+  - **The §6 preview** names what it describes ("applying this suggestion").
+  - **Docs:** README (the CLI and settings), ARCHITECTURE.md §6.
+- Tests:
+  - suggestions: the budget kept, a bigger budget, nothing old enough;
+  - only summarized exchanges, or waiting for the worker;
+  - both saving minimums, the dry run, none while pending, the next suggestion after a summary;
+  - accepting now or after a break, and a stale accept refused;
+  - the description and CLI output;
+  - per-model thresholds: longest prefix, fallback, a default for every known window, environment JSON and its validation, the break point using the model's threshold;
+  - auto-apply: off by default, past vs under the threshold, at most one version, run after each job;
+  - dashboard: the box and its buttons, accepting it, a stale page and a bad choice refused, the list marker, the "over N%" mark and the button order past the threshold.
+- Review: independent reviewer run.
+  - Must-fix: accepting a suggestion built on a version the user had made meanwhile, and "now" or auto-apply then applied both without the user's Apply. Fixed: `commands.create_suggested` refuses if a version is pending, creates the version and requests its apply in one transaction.
+  - Should-fix, all done:
+    - Usage from before the applied version took effect isn't trusted. Otherwise auto-apply could compact twice in a row.
+    - A failing suggestion shows as a line on the dashboard, not a 500.
+    - The worker uses `LIBER_PRICING` (pricing is carried in the suggestion rules).
+    - Tests: carry-forward readiness, a suggestion `create` would refuse, a tool loop in progress, the list limit, the route's guards, the worker surviving a failing suggestion, and the stale-usage rule.
+  - Nits done: a comment on the always-true end check; the README says auto-apply needs the worker's key.
+- make check: pass
+- Open issues / proposed follow-ups (owner to decide):
+  - The defaults (20,000 kept; 10,000 and 10% saved; 10 sessions on the list; 0.2 for 1M windows) are starting points to tune while dogfooding.
+  - Auto-apply only reconsiders a chat when the worker gets a job, i.e. on the chat's next request, using the latest recorded usage.
+  - A custom `LIBER_CONTEXT_THRESHOLDS` replaces the whole table, so a model left out falls back to `LIBER_CONTEXT_THRESHOLD` (0.7). That's documented. A startup log line naming such models could help.
+  - The request path's threshold compares the request's estimated message tokens, while the dashboard and the worker compare the API's count, which includes the system prompt and tools. They can disagree near the threshold. ADR 0020 notes it.
+- Next step: owner decides ADR 0020 (and 0018, 0019) and tries suggestions on a live session.

@@ -23,7 +23,7 @@ from liber.model.items import Plan
 from liber.plan import commands, cost, policy
 from liber.plan.commands import SessionView
 from liber.plan.versions import PlanVersion
-from liber.session.store import BranchRecord, RequestRecord
+from liber.session.store import BranchRecord, RequestRecord, input_tokens
 
 NOT_SUMMARIZED = "not summarized yet"
 CURRENT_TURN = "current turn"
@@ -226,6 +226,7 @@ class ContextMeter:
     outcome: str | None  # what Liber did with that request
     saved: int | None  # estimated message tokens Liber left out of it; 0: sent as is; None: unknown
     plan_version: int | None = None  # the version it was sent with
+    threshold: float | None = None  # the model's threshold share (§6, docs/decisions/0020)
     parts: tuple[MeterPart, ...] = ()  # the legend, in grid order; empty when not broken down
     squares: tuple[str, ...] = ()  # each square's class, in order
     columns: int = 0
@@ -238,12 +239,12 @@ class ContextMeter:
     def without_liber(self) -> int | None:
         return self.used + self.saved if self.saved is not None else None
 
-
-def input_tokens(record: RequestRecord) -> int:
-    """All of a request's input, as the API counted it: uncached, read from the cache, written to it."""
-    return (
-        (record.input_tokens or 0) + (record.cache_read_input_tokens or 0) + (record.cache_creation_input_tokens or 0)
-    )
+    @property
+    def over_threshold(self) -> bool:
+        """Past the model's threshold, by the API's count (marks the chat as urgent)."""
+        if self.window is None or self.threshold is None:
+            return False
+        return self.used >= self.threshold * self.window
 
 
 def latest_with_usage(requests: Sequence[RequestRecord]) -> RequestRecord | None:
@@ -255,11 +256,13 @@ def context_meter(
     latest: RequestRecord | None,
     applied: PlanVersion,
     items: Sequence[cost.ItemFacts] | None = None,
+    plan_policy: policy.PlanPolicy | None = None,
 ) -> ContextMeter | None:
     """How full the context window was on the latest request, as Liber sent it, and without Liber.
 
     `items`: the session's items (exact counts where the worker has them). Without them, only the
     totals: the session list leaves out the breakdown, and the saving for requests Liber edited.
+    `plan_policy`: for the model's threshold (the chat is marked past it); none without it.
 
     - Used is the API's count, so it is exact, whatever Liber did.
     - The saving is an estimate: the message tokens the applied plan takes out, as in a plan's
@@ -290,7 +293,8 @@ def context_meter(
     else:
         without = cost.rendered_tokens(list(items), Plan(), thinking)
         saved = max(without - cost.rendered_tokens(list(items), sent_plan, thinking), 0)
-    meter = ContextMeter(latest.model, window, used, outcome, saved, latest.plan_version)
+    threshold = policy.threshold_for(plan_policy, latest.model) if plan_policy is not None else None
+    meter = ContextMeter(latest.model, window, used, outcome, saved, latest.plan_version, threshold)
     if window is None or items is None or not known:
         return meter
     summaries = cost.frozen_tokens(sent_plan)

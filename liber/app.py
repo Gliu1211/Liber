@@ -37,7 +37,8 @@ from liber.dashboard.routes import router as dashboard_router
 from liber.log import configure_logging
 from liber.model.anthropic import RecentRequests
 from liber.pipeline import Prepared, prepare
-from liber.plan.policy import PlanPolicy
+from liber.plan.policy import plan_policy
+from liber.plan.suggest import suggest_policy
 from liber.proxy.forward import (
     create_upstream_client,
     describe,
@@ -97,11 +98,7 @@ def create_app(
     # The latest request of each recent conversation, so the next one only hashes what's new (ADR 0007).
     app.state.recent_requests = RecentRequests()
     app.state.blobs = BlobStore(settings.blobs_dir)  # offloaded originals (§4)
-    app.state.plan_policy = PlanPolicy(  # §6 break points
-        idle_apply_seconds=settings.idle_apply_seconds,
-        context_threshold=settings.context_threshold,
-        threshold_auto_apply=settings.threshold_auto_apply,
-    )
+    app.state.plan_policy = plan_policy(settings)  # §6 break points
     # Order matters: the specific routes first, then the catch-all for everything else.
     app.include_router(dashboard_router)  # /liber/..., §10: never forwarded upstream
     app.add_api_route("/v1/messages", proxy_messages, methods=["POST"])
@@ -153,7 +150,10 @@ def create_worker(settings: Settings, store: Store, model_client: ModelClient | 
                 log.info("worker_off", reason="LIBER_WORKER_API_KEY is not set")
                 return None
             model_client = AnthropicModelClient(settings.worker_api_key.get_secret_value(), settings.upstream_base_url)
-        return Worker(store, model_client, settings.summary_model, settings.carry_forward_reasoning)
+        auto_apply = suggest_policy(settings, plan_policy(settings)) if settings.threshold_auto_apply else None
+        return Worker(
+            store, model_client, settings.summary_model, settings.carry_forward_reasoning, auto_apply=auto_apply
+        )
     except Exception as exc:
         log.error("worker_off", reason=f"the worker could not start ({type(exc).__name__})")
         return None

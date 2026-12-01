@@ -5,6 +5,7 @@
     POST /liber/sessions/{id}/plan            offload / summarize / delete -> a pending version
     POST /liber/sessions/{id}/apply           apply the pending version at the next clean turn
     POST /liber/sessions/{id}/undo            go back one version, at the next clean turn
+    POST /liber/sessions/{id}/suggestion      accept the suggested plan, now or after a break
     GET  /liber/static/htmx.min.js            HTMX, shipped with Liber (nothing loads from the internet)
 
 Every action calls plan/commands.py, the code behind `liber plan`, and answers with the session's
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
@@ -36,11 +38,13 @@ from sqlalchemy.orm import Session
 
 from liber.config import Settings
 from liber.dashboard import views
-from liber.plan import commands, versions
+from liber.plan import commands, suggest, versions
+from liber.plan.policy import PlanPolicy
 from liber.plan.versions import PlanError
 from liber.session.store import BranchRecord, ChainNode, RequestRecord, Store
 
 HERE = Path(__file__).parent
+log = structlog.get_logger(__name__)
 LOOPBACK_NAMES = {"127.0.0.1", "localhost", "[::1]"}
 HTMX_PATH = HERE / "static" / "htmx.min.js"
 SECURITY_HEADERS = {
@@ -82,6 +86,27 @@ def settings_of(request: Request) -> Settings:
     return settings
 
 
+def policy_of(request: Request) -> PlanPolicy:
+    plan_policy: PlanPolicy = request.app.state.plan_policy
+    return plan_policy
+
+
+def suggest_rules(request: Request) -> suggest.SuggestPolicy:
+    return suggest.suggest_policy(settings_of(request), policy_of(request))
+
+
+async def suggestion_for(request: Request, session_id: str) -> suggest.Suggestion | suggest.NoSuggestion:
+    """The session's suggested plan, never an error page: a bug here must not hide the plan panel."""
+    try:
+        return await suggest.suggest(store_of(request), session_id, suggest_rules(request))
+    except Exception as exc:
+        log.warning("suggestion_failed", session_id=session_id, error=type(exc).__name__)
+        return suggest.NoSuggestion("Liber couldn't work out a suggestion (the proxy's log says why)")
+
+
+SUGGESTED_ON_LIST = 10  # the session list works out suggestions for this many recent sessions (ADR 0020)
+
+
 @router.get("/", response_class=HTMLResponse)
 async def index(request: Request) -> Response:
     store = store_of(request)
@@ -108,7 +133,16 @@ async def index(request: Request) -> Response:
                 items = views.counted_items(view)
             except PlanError:  # no items stored for it: the line shows the totals only
                 items = None
-        meters[session.id] = views.context_meter(record, applied, items)
+        meters[session.id] = views.context_meter(record, applied, items, policy_of(request))
+    # Suggestions for the most recently used sessions only: each is a dry run of `create`.
+    recent = sorted(latest.values(), key=lambda record: record.id, reverse=True)[:SUGGESTED_ON_LIST]
+    suggested = {}
+    for record in recent:
+        if record.session_id is None:  # latest_requests keeps only identified sessions; for the type checker
+            continue
+        found = await suggestion_for(request, record.session_id)
+        if isinstance(found, suggest.Suggestion):
+            suggested[record.session_id] = found
     return page(
         request,
         "index.html",
@@ -118,6 +152,7 @@ async def index(request: Request) -> Response:
             "side_branches": side_by_session,
             "states": states,
             "meters": meters,
+            "suggested": suggested,
             "compact": views.compact,
             "percent": views.percent,
             "worker_on": request.app.state.worker is not None,
@@ -223,6 +258,26 @@ async def undo(request: Request, session_id: str) -> Response:
     return await render_session(request, session_id, "_session.html", message, error)
 
 
+@router.post("/sessions/{session_id}/suggestion", response_class=HTMLResponse, dependencies=[Depends(from_this_page)])
+async def accept_suggestion(request: Request, session_id: str) -> Response:
+    """Create the suggested plan version, to apply at the next turn or after a break (ADR 0020).
+
+    The form carries the message it summarizes through, as shown. `create` checks it all again,
+    so a page left open while the chat moved on can't create anything `create` would refuse.
+    """
+    form = parse_qs((await request.body()).decode("utf-8", errors="replace"))
+    when = form.get("when", [""])[0]
+    message = error = None
+    try:
+        if when not in ("now", "idle"):
+            raise PlanError("choose when to apply the suggested plan")
+        through = message_number(form.get("through", [""])[0])
+        message = await suggest.accept(store_of(request), session_id, through, when == "now", suggest_rules(request))
+    except PlanError as exc:
+        error = str(exc)
+    return await render_session(request, session_id, "_session.html", message, error)
+
+
 @router.get("/static/htmx.min.js")
 async def htmx() -> Response:
     # Read when asked, not at import: a missing file breaks this page, never the proxy (hard rule 1).
@@ -254,6 +309,7 @@ async def render_session(
             db.scalars(select(RequestRecord).where(RequestRecord.session_id == session_id).order_by(RequestRecord.id))
         )
     )
+    found = await suggestion_for(request, session_id)
     context = {
         "view": view,
         "rows": views.item_rows(view),
@@ -262,7 +318,13 @@ async def render_session(
         "estimate": views.estimate_lines(view),
         "versions": views.plan_lines(view),
         "chart": views.usage_chart(requests),
-        "meter": views.context_meter(views.latest_with_usage(requests), view.state.applied, views.counted_items(view)),
+        "meter": views.context_meter(
+            views.latest_with_usage(requests), view.state.applied, views.counted_items(view), policy_of(request)
+        ),
+        "suggestion": found if isinstance(found, suggest.Suggestion) else None,
+        "suggestion_lines": suggest.describe(found) if isinstance(found, suggest.Suggestion) else [],
+        "no_suggestion": found.reason if isinstance(found, suggest.NoSuggestion) else None,
+        "idle_minutes": f"{policy_of(request).idle_apply_seconds / 60:g}",
         "compact": views.compact,
         "percent": views.percent,
         "message": message,

@@ -114,7 +114,7 @@ async def prepare(
         estimated_tokens = sum(item.tokens for item in parsed.items)
         prepared.context_share = policy.context_share(request.get("model"), estimated_tokens)
         pending_now = policy.pending_takes_effect(
-            state, messages, plan_policy, identity.idle_seconds, prepared.context_share
+            state, messages, plan_policy, identity.idle_seconds, prepared.context_share, request.get("model")
         )
         chosen, rendered, prepared.violations = render_with_plan(
             parsed, policy.candidates(state, messages, parsed.chain_hashes, pending_now), reference, prepared

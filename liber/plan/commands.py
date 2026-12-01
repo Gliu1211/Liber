@@ -166,14 +166,16 @@ def latest_model(db: Session, session_id: str) -> str | None:
     return db.scalars(query).first()
 
 
-def describe_estimate(estimate: cost.Estimate, exact_exchanges: int = 0) -> list[str]:
-    """What applying the pending version costs and saves (§6), for `show`."""
+def describe_estimate(
+    estimate: cost.Estimate, exact_exchanges: int = 0, what: str = "the pending version"
+) -> list[str]:
+    """What applying `what` costs and saves (§6), for `show`, the dashboard and suggested plans."""
     kind = "minor (appends after the frozen blocks)" if estimate.minor else "major (rewrites earlier history)"
     source = (
         f"exact counts for {exact_exchanges} exchange(s), estimates elsewhere" if exact_exchanges else "token estimates"
     )
     lines = [
-        f"  applying the pending version: {kind} (estimates, from {source})",
+        f"  applying {what}: {kind} (estimates, from {source})",
         f"    tokens per request (thinking not counted): about {estimate.tokens_now:,} now, "
         f"{estimate.tokens_after:,} after",
         f"    reprocessed once: about {estimate.reprocessed_tokens:,} tokens",
@@ -221,6 +223,37 @@ async def create(
     return f"Created plan version {version.number} (pending). To use it: liber plan apply --session {session_id}"
 
 
+async def create_suggested(
+    store: Store,
+    session_id: str,
+    through: int,
+    at_next_turn: bool,
+    summary_model: str = DEFAULT_SUMMARY_MODEL,
+    carry_forward_reasoning: bool = False,
+) -> versions.PlanVersion:
+    """Accept a suggested plan (docs/decisions/0020): one transaction, so nothing can slip in between.
+
+    A suggestion is only made with no version pending. If the user made one since (an open page,
+    the worker's auto-apply racing an Apply), building on it would put their version live along
+    with this one, without their Apply. So it's refused, inside the same write lock that creates
+    the version and, with `at_next_turn`, asks for this version, and no other, to be applied.
+    """
+    now = datetime.now(UTC)
+    writer = SummaryWriter(summarizer_id(summary_model), carry_forward_reasoning)
+
+    def write(db: Session) -> versions.PlanVersion:
+        pending = versions.read_state(db.connection(), session_id).pending
+        if pending is not None:
+            raise PlanError(f"plan version {pending.number} is pending now: apply or undo it first")
+        operations = checked_operations(db, session_id, through, (), (), None, writer)
+        version = versions.create_version(db.connection(), session_id, operations, now)
+        if at_next_turn:
+            versions.request_apply(db.connection(), session_id, now)
+        return version
+
+    return await store.run(write, immediate=True)
+
+
 def create_now(
     db: Session,
     session_id: str,
@@ -231,6 +264,24 @@ def create_now(
     now: datetime,
     writer: "SummaryWriter",
 ) -> versions.PlanVersion:
+    operations = checked_operations(db, session_id, summarize_through, offload, delete, note, writer)
+    return versions.create_version(db.connection(), session_id, operations, now)
+
+
+def checked_operations(
+    db: Session,
+    session_id: str,
+    summarize_through: int | None,
+    offload: tuple[str, ...],
+    delete: tuple[str, ...],
+    note: str | None,
+    writer: "SummaryWriter",
+) -> tuple[Operation, ...]:
+    """The new version's operations, after every check `create` makes (PlanError if one fails).
+
+    Only reads: `create` runs it in its write transaction, and a suggested plan (plan/suggest.py)
+    as a dry run in an ordinary read, so the two can never disagree about what's allowed.
+    """
     items = latest_branch_items(db, session_id)
     if not items:
         raise PlanError(f"no session {session_id}")
@@ -259,7 +310,7 @@ def create_now(
     if not operations:
         raise PlanError("nothing to do: give --summarize-through, --offload or --delete")
     refuse_unless_smaller(db, session_id, items, state, tuple(operations))
-    return versions.create_version(connection, session_id, tuple(operations), now)
+    return tuple(operations)
 
 
 def refuse_unless_smaller(

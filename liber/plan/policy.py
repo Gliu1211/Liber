@@ -8,9 +8,9 @@ current turn), so the rendered history doesn't flip between versions.
 
 The break points (§6):
     1. the user asks for it: `liber plan apply`, or undo
-    2. threshold: the request fills more than `context_threshold` of the model's context window;
-       recorded on every request, and applies the pending version only if
-       `threshold_auto_apply` is on (v1: opt-in)
+    2. threshold: the request fills more than its model's threshold share of the context window
+       (`threshold_for`: per model, docs/decisions/0020); recorded on every request, and applies
+       the pending version only if `threshold_auto_apply` is on (v1: opt-in)
     3. idle: the conversation was idle longer than the provider's cache lifetime, so the cache
        is gone anyway and applying edits costs nothing extra; the pending version is applied
        on the next request, requested or not
@@ -20,9 +20,10 @@ the frozen/live boundary (minor); anything else (an undo, a rebuilt or removed s
 history before it and reprocesses everything after the system prompt (major).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from liber.config import Settings
 from liber.model.items import Plan
 from liber.model.validate import in_flight_tool_loop_start, tool_results_in
 from liber.plan.versions import EMPTY, PlanState, PlanVersion
@@ -48,11 +49,29 @@ class PlanPolicy:
     """The tunable parts of §6 (from Settings in the app; defaults elsewhere)."""
 
     idle_apply_seconds: float = 300.0  # the provider's prompt-cache lifetime (5 minutes)
-    context_threshold: float = 0.7  # share of the context window
+    context_threshold: float = 0.7  # share of the context window, for a model without its own
+    # Per model, by id prefix (docs/decisions/0020; the app passes Settings.context_thresholds).
+    thresholds: dict[str, float] = field(default_factory=dict)
     threshold_auto_apply: bool = False  # v1: crossing the threshold applies nothing unless opted in
 
 
+def threshold_for(policy: PlanPolicy, model: Any) -> float:
+    """The model's threshold: its longest matching prefix in `policy.thresholds`, else the default."""
+    matches = [prefix for prefix in policy.thresholds if isinstance(model, str) and model.startswith(prefix)]
+    return policy.thresholds[max(matches, key=len)] if matches else policy.context_threshold
+
+
 DEFAULT_POLICY = PlanPolicy()
+
+
+def plan_policy(settings: Settings) -> PlanPolicy:
+    """§6's break points and thresholds, from the settings (the app, the CLI, the dashboard)."""
+    return PlanPolicy(
+        idle_apply_seconds=settings.idle_apply_seconds,
+        context_threshold=settings.context_threshold,
+        thresholds=dict(settings.context_thresholds),
+        threshold_auto_apply=settings.threshold_auto_apply,
+    )
 
 
 @dataclass(frozen=True)
@@ -88,13 +107,18 @@ def context_share(model: Any, estimated_tokens: int) -> float | None:
 
 
 def pending_takes_effect(
-    state: PlanState, messages: list[Any], policy: PlanPolicy, idle_seconds: float | None, share: float | None
+    state: PlanState,
+    messages: list[Any],
+    policy: PlanPolicy,
+    idle_seconds: float | None,
+    share: float | None,
+    model: Any = None,
 ) -> bool:
     """Is this the request where the pending version takes effect (a break point, at A1)?"""
     if state.pending is None or not at_clean_turn_boundary(messages):
         return False
     idle = idle_seconds is not None and idle_seconds > policy.idle_apply_seconds
-    over_threshold = policy.threshold_auto_apply and share is not None and share >= policy.context_threshold
+    over_threshold = policy.threshold_auto_apply and share is not None and share >= threshold_for(policy, model)
     return state.apply_requested or idle or over_threshold
 
 

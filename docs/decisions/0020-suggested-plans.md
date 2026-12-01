@@ -1,6 +1,6 @@
 # 0020 — Suggested plans: Liber proposes a summary, the user accepts it
 
-- Status: Proposed
+- Status: Proposed (owner's answers to the open questions recorded, 2026-12-01)
 - Date: 2026-12-01
 - Builds on: §6 (the threshold break point's "propose a plan"), [ADR 0014](0014-dashboard.md) (the
   dashboard), [ADR 0019](0019-context-meter.md) (the context meter)
@@ -42,19 +42,23 @@ Two facts shape the design:
 ## Options considered
 1. **Propose only past the threshold** (§6 as written). Simple, but it would rarely appear with a
    1M window.
-2. **Propose whenever a summary would save enough** (chosen). The threshold then only marks a
-   chat as urgent.
-3. **Apply automatically** at the threshold or when idle, without asking. That's an auto-rule,
-   which §6 keeps opt-in and off by default. Left for later; see the open questions.
-4. **Have the worker compute proposals in the background and log or notify.** That's the
-   "notify" half of §6 with no dashboard open. Left for later: the dashboard is where the user
-   decides, and the proposal is cheap to compute when the page loads.
+2. **Propose whenever a summary would save enough** (chosen). The threshold then marks a chat as
+   urgent, and is what the opt-in auto-apply acts on.
+3. **Apply automatically, without asking.** §6 keeps that opt-in and off by default. Chosen only
+   behind `LIBER_THRESHOLD_AUTO_APPLY` (owner, 2026-12-01; see 4 below).
+4. **Have the worker compute proposals in the background and notify.** That's the "notify" half of
+   §6 with no dashboard open. Left for later: the dashboard is where the user decides, and the
+   proposal is cheap to compute when the page loads.
 
 ## Decision
 1. **What's proposed:** a summary of the oldest part of the live region, through an exchange end
    chosen by fixed rules (no model call):
-   - **It keeps recent turns.** The newest `LIBER_SUGGEST_KEEP_EXCHANGES` completed exchanges
-     (default 3) stay as they are, plus the turn in progress.
+   - **It keeps a token budget of recent turns** (owner, 2026-12-01). The turn in progress and the
+     newest completed exchanges stay as they are, until they hold at least
+     `LIBER_SUGGEST_KEEP_TOKENS` (default 20,000 estimated tokens, thinking not counted). Whole
+     exchanges only, so the oldest one kept may take the total past the budget. A count of
+     exchanges was rejected because exchanges vary so much in size: one agentic task can be most
+     of a chat.
    - **It only covers what the worker has summarized.** The end is the latest one such that every
      exchange from the live region's start through it has its summary (and notes, with
      carry_forward_reasoning). If the newest exchanges are still waiting for the worker, the
@@ -68,63 +72,91 @@ Two facts shape the design:
    - **None while a version is pending.** The page shows the pending one instead, as now.
    - **No pins.** Kept code (ADR 0017) is part of the summaries anyway. Pins stay a manual choice
      (`liber plan create --pin`).
-2. **Where it's shown:**
+2. **The threshold is set per model** (owner, 2026-12-01).
+   - `LIBER_CONTEXT_THRESHOLDS` is a table of shares by model id prefix (longest prefix wins, as
+     for prices). Its defaults:
+     - 0.7 for 200k windows (140k tokens);
+     - 0.2 for 1M windows (200k tokens: about where a 200k model would stop, and twice the size of
+       the dogfooding chats).
+   - `LIBER_CONTEXT_THRESHOLD` (0.7) stays the fallback for a model with a known window but no
+     entry.
+   - The request path's threshold break point uses the same table.
+3. **Where it's shown:**
    - **Session page:** a box above the plan panel. It says "Suggested: summarize messages a–b
-     (N exchanges, topics …), keeping the last 3 exchanges as they are", and shows the same
-     preview as the Summarize form.
+     (N exchanges), keeping the newest ~K tokens as they are", and shows the same preview as the
+     Summarize form.
    - **Session list:** a "plan suggested" marker. It's computed only for the 10 most recently used
-     sessions, so the page stays fast. A chat past the threshold, by the meter's exact count, is
-     also marked "over 70%".
+     sessions, so the page stays fast. A chat past its model's threshold, by the meter's exact
+     count, is marked "over N%".
    - **CLI:** `liber plan suggest --session S` prints the same proposal and the `create` command
      for it.
-3. **Accepting it.** Two buttons, both ordinary commands, so a stale page can't create anything
+4. **Accepting it.** Two buttons, both ordinary commands, so a stale page can't create anything
    `create` would refuse:
-   - **"Apply when the cache has expired"** (the default below the threshold): `create` only. The
-     idle break point applies it at the next new turn after a break, when applying costs nothing
-     extra. The page says so.
+   - **"Apply when the cache has expired"** (the default below the threshold; owner, 2026-12-01):
+     `create` only. The idle break point applies it at the next new turn after a break, when
+     applying costs nothing extra. The page says so.
    - **"Apply at the next turn"** (the default past the threshold): `create`, then `apply`, with
      the one-time cost shown.
    - No "Dismiss": nothing about a proposal is stored. It is worked out again on every page load,
      so it can't go stale. Ignoring it costs nothing.
-4. **Unchanged:**
-   - The request path, the break points, and `LIBER_THRESHOLD_AUTO_APPLY`, which still applies
-     only a version that already exists.
+5. **Opt-in auto-apply creates the suggested version** (owner, 2026-12-01).
+   - With `LIBER_THRESHOLD_AUTO_APPLY` on, when a chat is past its threshold and has no pending
+     version, the background worker creates the suggested version and asks for it to be applied.
+     It's applied at the next clean turn, as Apply is.
+   - The worker checks after it finishes a session's job, by the latest request's exact count, so
+     the version is made only once the summaries it needs exist. It does this off the request path
+     (hard rule 4), and logs `plan_suggested_and_applied`.
+   - Off by default, as §6 requires. Without it, nothing is created unless the user accepts.
+6. **Claude Code's own compaction** (owner, 2026-12-01): if Claude Code measures its context from
+   the API's usage, Liber's reductions also put off its own compaction. That's wanted. Proposals
+   don't try to act before Claude Code does.
+7. **Unchanged:**
+   - The request path, apart from the threshold coming from the per-model table.
+   - The break points.
    - Hard rule 5: a proposal only adds a frozen block after the existing ones (a minor
      compaction, D6). It never edits one.
-5. **The defaults are starting points,** to be tuned while dogfooding: 3 exchanges kept, 10,000
-   tokens and 10% saved, 10 sessions on the list.
+8. **The defaults are starting points,** to be tuned while dogfooding: 20,000 tokens kept, 10,000
+   tokens and 10% saved, 10 sessions on the list, and the thresholds.
 
 ## Implementation notes (for the build)
 - **Split `commands.create_now`** into a read-only part that builds and checks the operations,
   and the write. `create` keeps its single `BEGIN IMMEDIATE` transaction. The proposal uses the
   read-only part in an ordinary read, so the dashboard never holds the write lock (hard rule 1).
-- **`commands.suggest(store, session_id, settings) -> Suggestion | None`** is shared by the
-  dashboard and the CLI, as `create`, `apply` and `undo` already are.
+- **`plan/suggest.py`** holds `suggest(store, session_id, …) -> Suggestion | NoSuggestion`, shared
+  by the dashboard, the CLI and the worker, as `create`, `apply` and `undo` already are.
+  `NoSuggestion` says why there's none.
+- **Accepting is one transaction** (`commands.create_suggested`):
+  - it refuses if a version is pending;
+  - it creates the version;
+  - with "at the next turn", it asks for that version to be applied.
+
+  So a version the user made meanwhile (an open page, or the worker racing an Apply) is never
+  applied with it, without their Apply.
+- **Only current usage counts.** The latest request's size, used for "past the threshold" and the
+  saving's share, is trusted only if that request was sent with the applied version. Right after
+  a version takes effect, the newest recorded usage is still from before it, because the worker's
+  job starts before the reply's usage is recorded. Trusting it would suggest a second compaction
+  at once.
+- **On the dashboard, a failed suggestion is a line, not an error page.** The plan panel, with Undo,
+  stays usable.
 - **Tests:**
-  - the chosen end: K exchanges kept, readiness fallback, nothing when too few exchanges;
+  - the chosen end: the token budget kept, readiness fallback, nothing when too little is left;
   - the saving gate, at both minimums;
   - no proposal while a version is pending, and the shrink check;
+  - per-model thresholds;
   - both buttons, and accepting from a stale page;
+  - auto-apply on and off;
   - the session list's limit, the threshold mark, and the CLI output.
 
 ## Consequences
 - A chat gets a ready-made compaction without the user choosing a message. With the idle
   button, it costs no extra cache write.
 - A dashboard load does a little more work: one dry run per session shown.
-- Liber now suggests what to drop. The user still decides, and the preview says what it costs and
-  drops. A poor default (too many or too few exchanges kept) would show up while dogfooding as
+- Liber now suggests what to drop. The user still decides, unless they turned auto-apply on, and
+  the preview says what it costs and drops. A poor budget would show up while dogfooding as
   proposals the owner never accepts, or regrets.
-- The threshold becomes a marker of urgency, not the trigger. If it is kept as the trigger for
-  `LIBER_THRESHOLD_AUTO_APPLY`, 70% may be too late for 1M windows.
-
-## Open questions for the owner
-1. **What to keep:** a fixed number of exchanges (3), or a token budget? Exchanges in Claude Code
-   vary a lot in size, since one agentic task can be most of a chat.
-2. **The default button below the threshold:** "when the cache has expired" (free, but later), or
-   "at the next turn"?
-3. **Auto-apply:** should `LIBER_THRESHOLD_AUTO_APPLY` (opt-in) also create the suggested version
-   when none is pending? Auto-apply would then work without a manual plan.
-4. **The threshold:** should 70% be lower for 1M windows, or set per model?
-5. **Claude Code's own compaction:** if Claude Code measures its context from the API's usage
-   (not checked), Liber's reductions also put it off. Is that wanted, or should Liber's proposals
-   assume Claude Code may compact first?
+- The threshold marks urgency, and is what auto-apply acts on. With the per-model defaults, a 1M
+  chat is marked at 200k tokens, not 700k.
+- The request path's threshold compares the request's estimated message tokens (system and tools
+  aren't estimated), while the dashboard and the worker use the API's exact count. Near the
+  threshold the two can disagree by the size of the system prompt and tools.

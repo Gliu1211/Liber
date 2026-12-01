@@ -119,6 +119,18 @@ the session's recorded requests, so pinning needs `LIBER_RECORD_BODIES` on (the 
 liber plan undo --session SESSION     # back to the previous version, also at the next new turn
 ```
 
+Liber also suggests a plan itself ([ADR 0020](docs/decisions/0020-suggested-plans.md)): a summary
+of the oldest part of the conversation that keeps the newest turns as they are (about
+`LIBER_SUGGEST_KEEP_TOKENS`), covers only what the worker has summarized, and saves enough to be
+worth a cache restart. The session page shows it with its preview and two buttons: apply it
+after your next break, when the prompt cache has expired and applying costs nothing extra, or at
+the next turn. The session list marks chats that have one, and chats past their model's threshold.
+From the command line:
+
+```bash
+liber plan suggest --session SESSION  # the suggestion and the commands that accept it, or why there's none
+```
+
 Summaries are written ahead of time by Liber's background worker, which needs its own API key
 (`LIBER_WORKER_API_KEY`, [ADR 0013](docs/decisions/0013-background-worker.md)). It summarizes each
 completed exchange once with a cheap model and counts its tokens exactly. `liber plan show` says
@@ -150,8 +162,12 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_RECORD_BODIES` | `true` | Store request/response bodies. Usage and latency are always stored. |
 | `LIBER_UPSTREAM_READ_TIMEOUT` | `600` | Longest silence (seconds) tolerated while streaming. |
 | `LIBER_IDLE_APPLY_SECONDS` | `300` | After this long idle, a pending plan version takes effect at the next new turn (§6). Matches the 5-minute prompt cache; use `3600` if your client uses the 1-hour cache. |
-| `LIBER_CONTEXT_THRESHOLD` | `0.7` | Share of the model's context window at which a request is flagged (`requests.context_share`). |
-| `LIBER_THRESHOLD_AUTO_APPLY` | `false` | Also apply the pending plan version when the threshold is crossed. |
+| `LIBER_CONTEXT_THRESHOLDS` | 0.7 for 200k windows, 0.2 for 1M windows | Per model (JSON, model id prefix → share of the context window): past it, a chat is marked in the dashboard and, with auto-apply, compacted ([ADR 0020](docs/decisions/0020-suggested-plans.md)). Replaces the whole table. |
+| `LIBER_CONTEXT_THRESHOLD` | `0.7` | The threshold for a model with a known window but no entry in `LIBER_CONTEXT_THRESHOLDS`. |
+| `LIBER_THRESHOLD_AUTO_APPLY` | `false` | For a chat past its threshold, the background worker (so `LIBER_WORKER_API_KEY` is needed) creates the suggested plan and applies it at the next new turn; a pending version is applied there too. |
+| `LIBER_SUGGEST_KEEP_TOKENS` | `20000` | A suggested plan keeps the newest turns as they are until they hold this many tokens (whole exchanges). |
+| `LIBER_SUGGEST_MIN_SAVING_TOKENS` | `10000` | A plan is suggested only if it saves at least this many tokens per request… |
+| `LIBER_SUGGEST_MIN_SAVING_SHARE` | `0.1` | …and at least this share of the latest request's size. |
 | `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok). Replaces the whole default table. |
 | `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts). Unset: the worker is off and plans can't summarize. Never stored or logged. |
 | `LIBER_SUMMARY_MODEL` | `claude-haiku-5-5` | The model that writes summaries and topic labels. |
