@@ -378,3 +378,22 @@ def test_requests_without_messages_are_not_remembered() -> None:
     recent.remember(parse({"model": "m", "messages": []}))
 
     assert recent.entries == []
+
+
+def test_recent_requests_finds_the_conversation_across_a_deferred_tool_load() -> None:
+    # ADR 0022: the model loading a deferred tool adds it to `tools` mid-chat. That's still the
+    # same conversation, so the earlier request is still the one to reuse (no full re-parse).
+    bash = {"name": "Bash", "description": "Run a command.", "input_schema": {"type": "object"}}
+    recall = {"name": "mcp__liber__liber_recall", "input_schema": {"type": "object"}, "defer_loading": True}
+    recent = RecentRequests()
+    first_turn = parse({**conversation("hi"), "tools": [bash]})
+    recent.remember(first_turn)
+
+    after_load = {**conversation("hi", "hello", "recall it"), "tools": [bash, recall]}
+    up_front_changed = {**conversation("hi", "hello", "recall it"), "tools": []}
+
+    assert recent.find(after_load) is first_turn
+    assert recent.find(up_front_changed) is None
+    reused = parse(after_load, previous=first_turn)
+    assert reused.messages[0] == first_turn.messages[0]
+    assert reused.chain_hashes == parse(after_load).chain_hashes

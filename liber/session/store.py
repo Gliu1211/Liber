@@ -141,7 +141,7 @@ class SessionRecord(Base):
     __tablename__ = "sessions"
 
     id: Mapped[str] = mapped_column(primary_key=True)
-    root_hash: Mapped[str]  # h_0 = H(system || tools)
+    root_hash: Mapped[str]  # h_0 = H(system || up-front tools), D7 and ADRs 0018/0022
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # When it was last used = the latest last_seen_at of its branches (kept there only, so a
     # request updates one row instead of two).

@@ -129,17 +129,31 @@ def without_client_header(block: Any) -> Any:
     return {**block, "text": rest}
 
 
-def root_hash(system: Any, tools: Any) -> str:
-    """h_0: the system prompt and tool definitions a conversation starts from.
+def is_deferred(tool: Any) -> bool:
+    """A tool the client sends with `defer_loading: true`: not shown to the model up front.
 
-    Without the client's billing-header line (without_client_header): a resumed chat whose
-    client updated in between is still the same conversation, with the same item ids.
+    Claude Code sends MCP tools (and some of its own) this way, adding each to `tools` only once
+    the model loads it through ToolSearch, partway through a chat (ADR 0022).
+    """
+    return isinstance(tool, dict) and tool.get("defer_loading") is True
+
+
+def root_hash(system: Any, tools: Any) -> str:
+    """h_0: the system prompt and up-front tool definitions a conversation starts from.
+
+    Two things the client changes mid-conversation are left out, so they don't turn one chat into
+    several sessions with different item ids:
+    - the client's billing-header line (without_client_header, ADR 0018): a chat resumed after
+      the client updated;
+    - deferred tools (is_deferred, ADR 0022): a chat in which the model loads a tool.
+    The request itself is forwarded untouched; this changes what Liber hashes, nothing else.
     """
     blocks = as_blocks(system)
     if blocks:
         blocks = [without_client_header(blocks[0]), *blocks[1:]]
     system_blocks = [without_cache_control(block) for block in blocks]
-    tool_definitions = [without_cache_control(tool) for tool in tools] if isinstance(tools, list) else []
+    up_front = [tool for tool in tools if not is_deferred(tool)] if isinstance(tools, list) else []
+    tool_definitions = [without_cache_control(tool) for tool in up_front]
     return sha256_hex(canonical_json({"system": system_blocks, "tools": tool_definitions}))
 
 

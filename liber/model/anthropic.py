@@ -76,13 +76,18 @@ class MessageFrame:
 @dataclass(frozen=True)
 class ParsedRequest:
     original: dict[str, Any]  # the request as received; never modified
-    root_hash: str  # h_0 = H(system || tools)
+    root_hash: str  # h_0 = H(system || up-front tools): D7, ADRs 0018 and 0022
     messages: list[MessageFrame]
     items: list[Item]  # every content block, in conversation order
 
     @property
     def chain_hashes(self) -> list[str]:
         return [frame.chain_hash for frame in self.messages]
+
+
+def up_front_tools(tools: Any) -> list[Any]:
+    """The tools the model sees from the start: all but those marked deferred (ADR 0022)."""
+    return [tool for tool in tools if not chain.is_deferred(tool)] if isinstance(tools, list) else []
 
 
 class RecentRequests:
@@ -99,20 +104,23 @@ class RecentRequests:
         self.entries: list[ParsedRequest] = []  # most recently used first
 
     def find(self, request: Any) -> ParsedRequest | None:
-        """The latest request that starts like this one: same first message, system and tools.
+        """The latest request that starts like this one: same first message, system and up-front tools.
 
-        Those don't change while a conversation goes on, and each comparison is a cheap == that
-        usually stops at the first difference.
+        Those don't change while a conversation goes on (deferred tools do: Claude Code adds one to
+        `tools` when the model loads it, ADR 0022, so they're left out), and each comparison is a
+        cheap == that usually stops at the first difference. A wrong match only costs hashing:
+        parse() reuses nothing whose chain hashes differ.
         """
         messages = request.get("messages") if isinstance(request, dict) else None
         if not isinstance(messages, list) or not messages:
             return None
+        tools = up_front_tools(request.get("tools"))
         for entry in self.entries:
             earlier = entry.original
             if (
                 earlier["messages"][0] == messages[0]
                 and earlier.get("system") == request.get("system")
-                and earlier.get("tools") == request.get("tools")
+                and up_front_tools(earlier.get("tools")) == tools
             ):
                 return entry
         return None
