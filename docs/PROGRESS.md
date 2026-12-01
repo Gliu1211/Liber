@@ -546,3 +546,13 @@ Template:
   - then ADR 0021 step 1 (recall only), once its open questions are answered;
   - confirm the `ToolSearch` merge on a real recorded chat.
 - Next step: owner decides ADRs 0021 and 0022.
+
+## 2026-12-01 — Owner decision: ADRs 0021 and 0022 accepted
+- Done: [ADR 0021](decisions/0021-recall-through-mcp.md) (recall through MCP) and [ADR 0022](decisions/0022-deferred-tools-out-of-h0.md) (deferred tools out of h_0) accepted. The owner took the recommendations for 0021's open questions; they're recorded in the ADR:
+  - stdio `liber mcp`;
+  - a per-version hint flag (`LIBER_RECALL_HINTS`, default off);
+  - a plain transcript for summaries;
+  - about 4,000 tokens per page, 3 lines of context, at most 20 matches per call.
+- **The library (question 2) had no recommendation in the draft.** At acceptance it was set to the official MCP Python SDK through its low-level server API, with a hand-written server as the fallback. This is flagged in the ADR for the owner to confirm before the recall build.
+- ARCHITECTURE.md: D3 now says recall goes through an MCP tool (accepted, not built yet), and §14's v2 line points at ADRs 0021 and 0022.
+- Next step (owner asked for it): build ADR 0022. Then ADR 0021.

@@ -1,6 +1,6 @@
 # 0022 — Leave deferred tools out of h_0
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-01)
 - Date: 2026-12-01
 - Amends: [ADR 0005](0005-conversation-identity-details.md) and
   [ADR 0018](0018-client-header-and-side-requests.md) (what h_0 covers). D7 is Provisional.

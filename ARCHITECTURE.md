@@ -37,9 +37,10 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 - Claude Code speaks this format, so the owner can dogfood Liber on daily work immediately.
 - An OpenAI-compatible adapter comes later as a separate parse/render pair (see §4).
 
-### D3 — Offload = pointer note + undo; no recall in v1 · Decided
+### D3 — Offload = pointer note + undo; recall through an MCP tool · Decided
 - **Options:** (a) pointer + undo, (b) proxy re-inserts offloaded items via search before forwarding, (c) inject a `recall(id)` tool and run the tool loop inside the proxy.
-- **Chosen:** (a) for v1. (c) is the v2 stretch goal: it requires the proxy to intercept the model's tool call (the client doesn't know the tool exists), execute it, send a follow-up request, and stitch the streams.
+- **Chosen:** (a) for v1. (c) as planned would require the proxy to intercept the model's tool call (the client doesn't know the tool exists), execute it, send a follow-up request, and stitch the streams.
+- **Recall ([ADR 0021](docs/decisions/0021-recall-through-mcp.md), accepted, not built yet) replaces (c):** a read-only `liber_recall` tool served by `liber mcp` over stdio (MCP). The client runs the tool loop itself, and the result arrives as a `tool_result` at the end of the conversation, so nothing earlier changes (no cache rebuild, no thinking dropped). Offloaded items are recalled by the content-hash prefix in their pointer note, and summarized ranges by a chain-hash handle on the frozen block. Clients without MCP keep (a). It needs [ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md) (deferred tools out of h_0) first.
 
 ### D4 — Stack: Python + FastAPI · Decided
 - Owner's strongest language; streaming code must be explainable line by line in interviews.
@@ -319,7 +320,7 @@ Makefile              setup, check, fmt, eval targets
 ## 14. Roadmap
 
 - **v1 (complete, owner, 2026-11-11):** passthrough proxy → context model + validator → Tier 1 eval gate → plans + frozen blocks → worker → dashboard → Tier 2 quality evals. Every step after the gate exists must pass it.
-- **v2:** `recall` tool loop (D3c), OpenAI adapter (D2), embedding-based topic map, smarter auto-rules.
+- **v2:** recall through MCP (D3, [ADR 0021](docs/decisions/0021-recall-through-mcp.md); accepted, after [ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md)), OpenAI adapter (D2), embedding-based topic map, smarter auto-rules.
 
 ## 15. Engineering practices and agent harness
 
