@@ -1,6 +1,6 @@
 # 0019 — Show how full the context window is, as sent and without Liber
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-01)
 - Date: 2026-11-27
 - Extends: [ADR 0014](0014-dashboard.md) (the dashboard)
 

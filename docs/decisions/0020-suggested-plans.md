@@ -1,6 +1,6 @@
 # 0020 — Suggested plans: Liber proposes a summary, the user accepts it
 
-- Status: Proposed (owner's answers to the open questions recorded, 2026-12-01)
+- Status: Accepted (owner, 2026-12-01); the owner's answers to its open questions are marked in the Decision
 - Date: 2026-12-01
 - Builds on: §6 (the threshold break point's "propose a plan"), [ADR 0014](0014-dashboard.md) (the
   dashboard), [ADR 0019](0019-context-meter.md) (the context meter)
