@@ -8,6 +8,8 @@ raises), then goes on. The worker, on its own time:
         summary + topic, if not cached                   (worker/summarize.py)
         carry-forward notes, if the setting is on and they aren't cached
         each result written to the database as soon as it's made
+    then, only with LIBER_THRESHOLD_AUTO_APPLY: the suggested plan for a chat past its
+    threshold, created and applied (`apply_suggestion`, docs/decisions/0020)
 
 Hard rule 4: nothing here runs on the request path, and the request path never waits for it.
 A failure is logged and stays here: `submit` swallows its own errors, every exchange is handled
@@ -43,6 +45,9 @@ from liber.cache import exchanges
 from liber.cache.exchanges import Exchange
 from liber.model.anthropic import ParsedRequest
 from liber.model.items import ExchangeSummary, Item
+from liber.plan import suggest
+from liber.plan.suggest import SuggestPolicy
+from liber.plan.versions import PlanError
 from liber.session.store import Store
 from liber.worker import summarize
 from liber.worker.client import ModelClient, ModelUnavailable, WorkerMisconfigured, with_retries
@@ -81,6 +86,7 @@ class Worker:
         carry_forward_reasoning: bool = False,
         retry: Retry = DEFAULT_RETRY,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        auto_apply: SuggestPolicy | None = None,
     ) -> None:
         self.store = store
         self.client = client
@@ -94,6 +100,9 @@ class Worker:
         self.wake = asyncio.Event()
         self.gave_up: set[tuple[str, str, str]] = set()  # (what, exchange key, model) that can't succeed
         self.disabled: str | None = None  # why no call can succeed, once that's known
+        # LIBER_THRESHOLD_AUTO_APPLY (opt-in, docs/decisions/0020): after a job, accept the suggested
+        # plan for a chat past its threshold. None: never (the default).
+        self.auto_apply = auto_apply
 
     def submit(self, session_id: str, parsed: ParsedRequest) -> None:
         """Queue a request's history for the worker. For the request path: instant, never raises."""
@@ -122,6 +131,10 @@ class Worker:
                     await self.process(job)
                 except Exception as exc:  # a bug here must not stop the worker
                     log.warning("worker_job_failed", session_id=session_id, error=type(exc).__name__)
+                try:
+                    await self.apply_suggestion(session_id)
+                except Exception as exc:
+                    log.warning("worker_suggestion_failed", session_id=session_id, error=type(exc).__name__)
 
     async def process(self, job: Job) -> None:
         """Count and summarize the job's completed exchanges that aren't in the cache yet."""
@@ -160,6 +173,26 @@ class Worker:
         except WorkerMisconfigured as exc:
             self.disabled = str(exc)
             log.error("worker_off", reason=f"{exc}: check LIBER_WORKER_API_KEY and LIBER_SUMMARY_MODEL")
+
+    async def apply_suggestion(self, session_id: str) -> None:
+        """With auto-apply on: if the chat is past its threshold, create the suggested plan version
+        and ask for it to be applied at the next clean turn (docs/decisions/0020).
+
+        After the job, so the summaries it needs exist. The suggestion is only made with no version
+        pending, so this creates at most one version per crossing. "Past its threshold" is the
+        latest request's size as the API counted it.
+        """
+        if self.auto_apply is None or self.disabled is not None:
+            return
+        found = await suggest.suggest(self.store, session_id, self.auto_apply)
+        if not isinstance(found, suggest.Suggestion) or not found.over_threshold:
+            return
+        try:
+            await suggest.accept(self.store, session_id, found.last, at_next_turn=True, rules=self.auto_apply)
+        except PlanError as exc:  # the user changed the plan meanwhile: their choice stands
+            log.info("plan_suggestion_not_applied", session_id=session_id, reason=str(exc))
+            return
+        log.info("plan_suggested_and_applied", session_id=session_id, through=found.last, saving=found.saving)
 
     async def attempt(
         self, what: str, exchange: Exchange[Item], model: str, work: Callable[[], Awaitable[T]]

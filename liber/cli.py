@@ -13,7 +13,8 @@ import uvicorn
 
 from liber.app import create_app
 from liber.config import Settings
-from liber.plan import commands
+from liber.plan import commands, suggest
+from liber.plan.policy import plan_policy
 from liber.plan.versions import PlanError
 from liber.session.store import Store
 
@@ -64,7 +65,7 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def add_plan_commands(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
-    """`liber plan show|create|apply|undo` (plan/commands.py does the work)."""
+    """`liber plan show|create|suggest|apply|undo` (plan/commands.py and plan/suggest.py do the work)."""
     plan = commands.add_parser("plan", help="show and edit a session's plan (§4)")
     actions = plan.add_subparsers(dest="plan_command", required=True)
     show = actions.add_parser("show", help="list sessions, or one session's items and plan versions")
@@ -82,6 +83,8 @@ def add_plan_commands(commands: "argparse._SubParsersAction[argparse.ArgumentPar
         metavar="ITEM",
         help="keep this item as it was inside the summary (repeatable)",
     )
+    suggested = actions.add_parser("suggest", help="the plan Liber suggests for a session (docs/decisions/0020)")
+    suggested.add_argument("--session", required=True)
     for name, text in (("apply", "apply the pending version at the next clean turn"), ("undo", "go back one version")):
         action = actions.add_parser(name, help=text)
         action.add_argument("--session", required=True)
@@ -111,6 +114,9 @@ def run_plan_command(args: argparse.Namespace, settings: Settings) -> int:
                     carry_forward_reasoning=settings.carry_forward_reasoning,
                     pin=tuple(args.pin),
                 )
+            if args.plan_command == "suggest":
+                rules = suggest.suggest_policy(settings, plan_policy(settings))
+                return suggest.describe_for_cli(await suggest.suggest(store, args.session, rules))
             if args.plan_command == "apply":
                 return await commands.apply(store, args.session)
             return await commands.undo(store, args.session)

@@ -128,6 +128,13 @@ class RequestRecord(Base):
     input_transformations: Mapped[str | None] = mapped_column(Text)
 
 
+def input_tokens(record: RequestRecord) -> int:
+    """All of a request's input, as the API counted it: uncached, read from the cache, written to it."""
+    return (
+        (record.input_tokens or 0) + (record.cache_read_input_tokens or 0) + (record.cache_creation_input_tokens or 0)
+    )
+
+
 class SessionRecord(Base):
     """A conversation: every branch that grew from the same first message (D7)."""
 

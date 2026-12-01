@@ -167,7 +167,7 @@ If validation fails → forward the original request and record the failure.
 
 Edits move from pending to applied only at a **break point**, and only when the request ends at a **clean turn boundary**: its latest message is a user turn with no `tool_result` blocks (ADR 0004 A1). Otherwise the plan stays pending until the next clean boundary. The break points are:
 1. **User clicks Apply** in the dashboard.
-2. **Threshold:** context exceeds a configurable share of the window (default 70%). v1 behavior: notify and propose a plan in the dashboard; auto-apply is **opt-in**.
+2. **Threshold:** context exceeds a configurable share of the window, set per model (default 70% for 200k windows, 20% for 1M windows). v1 behavior: the dashboard marks the chat and shows the suggested plan; auto-apply is **opt-in**, and creates and applies the suggested plan ([ADR 0020](docs/decisions/0020-suggested-plans.md), Proposed).
 3. **Idle:** the session has been idle longer than the provider's cache lifetime (configurable, default 5 minutes) — the cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
 
 Early edits (anything before the frozen/live boundary) trigger a **major compaction** and the dashboard shows, before applying:
@@ -175,6 +175,8 @@ Early edits (anything before the frozen/live boundary) trigger a **major compact
 - Pricing ratios come from a user-editable config table, not hard-coded claims.
 
 **A plan must make requests smaller** (owner, 2026-11-06). `liber plan create` estimates the request size with the applied version and with the new one (the same estimate `liber plan show` prints; thinking isn't counted on either side: a conservative choice by the owner, 2026-11-09, since leaving it out wasn't a measurable saving in one Tier 2 task, pending a `count_tokens` check) and refuses the new version unless it is smaller. Every compaction costs a cache restart and drops older reasoning; one that saves nothing isn't worth it. Typical cases: a summary of short exchanges, or offloading an item smaller than its pointer note.
+
+**Suggested plans** ([ADR 0020](docs/decisions/0020-suggested-plans.md), Proposed). Liber proposes a summary whenever one would save enough, not only past the threshold. The proposal summarizes the oldest part of the live region, keeps the newest turns up to a token budget, and covers only what the worker has summarized. It is a dry run of `create`, so it passes the same checks. The user accepts it to apply after the next break (the idle break point: no extra cache cost) or at the next turn. Nothing about it is stored.
 
 Optional v1 auto-rules (off by default, deterministic, no LLM): e.g. "offload tool results larger than N tokens that are older than K turns".
 
