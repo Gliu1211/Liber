@@ -511,3 +511,48 @@ Template:
   - A custom `LIBER_CONTEXT_THRESHOLDS` replaces the whole table, so a model left out falls back to `LIBER_CONTEXT_THRESHOLD` (0.7). That's documented. A startup log line naming such models could help.
   - The request path's threshold compares the request's estimated message tokens, while the dashboard and the worker compare the API's count, which includes the system prompt and tools. They can disagree near the threshold. ADR 0020 notes it.
 - Next step: owner decides ADR 0020 (and 0018, 0019) and tries suggestions on a live session.
+
+## 2026-12-01 — Owner decision: ADRs 0018, 0019 and 0020 accepted
+- Done: [ADR 0018](decisions/0018-client-header-and-side-requests.md) (client header out of h_0; side requests folded), [ADR 0019](decisions/0019-context-meter.md) (context meter) and [ADR 0020](decisions/0020-suggested-plans.md) (suggested plans, with the owner's answers already recorded in it) accepted as written.
+- ARCHITECTURE.md: "Proposed" marks removed from §6 and §10. D7 now says h_0 leaves out Claude Code's billing-header line, and that replaced last messages are listed as side requests. ADR 0005 notes that 0018 amends it.
+- No code changed.
+
+## 2026-12-01 — ADR 0021 (recall through MCP) and ADR 0022 (deferred tools out of h_0) drafted
+- Asked by the owner: how an MCP server for Liber would work, starting with recall (D3's v2 item).
+- **The check first.** I ran Claude Code 2.1.333 offline in this container:
+  - **Setup:**
+    - a scratch HOME/config with a dummy key;
+    - `ANTHROPIC_BASE_URL` pointed at a fake API that records requests and scripts the model's replies;
+    - a minimal stdio MCP server with a `liber_recall` tool;
+    - two runs, default and `ENABLE_TOOL_SEARCH=true`.
+  - **The loop works:** the model calls the tool, Claude Code runs it over MCP, and the result comes back as a `tool_result`.
+  - **Claude Code defers MCP tools.** They're absent until the model calls `ToolSearch`, then present with `defer_loading: true`. So `tools` changes mid-chat. Replaying the recorded requests through `session/chain.identify` showed the request after the tool load **starts a new session**.
+  - This happens for any deferred tool Claude Code loads, not only MCP ones. Leaving `defer_loading` tools out of h_0 keeps it stable across the whole chat in both runs.
+  - Also seen: Claude Code merged the `ToolSearch` round into the next tool round (rewriting messages 2–3), which Liber records as a fork. Worth confirming on real traffic.
+  - The recordings contain Claude Code's system prompt and this container's paths, so they were not committed.
+- Drafted (both **Proposed**):
+  - [ADR 0022](decisions/0022-deferred-tools-out-of-h0.md): `root_hash` skips tools marked `defer_loading: true`.
+    - A small change, and it fixes session splits Liber has today.
+    - It's needed before recall.
+  - [ADR 0021](decisions/0021-recall-through-mcp.md): a read-only `liber_recall(handle, search, page)` tool, served by `liber mcp` over stdio.
+    - **Handles:** offloaded items use their content-hash prefix (already in the pointer note). Summaries get a `recall` attribute: the chain-hash prefix of the range's last message.
+    - **Originals:** summarized ranges' originals are kept as blobs at apply time, so recall doesn't depend on `LIBER_RECORD_BODIES`.
+    - **Hints:** naming the tool in notes and summaries is fixed per plan version (`LIBER_RECALL_HINTS`), so applied versions keep rendering byte-identically (A2).
+    - **Evals:** a Tier 2 condition F (B + recall).
+    - **Open questions for the owner:** transport, MCP SDK vs hand-written server, the hint flag, the summary recall format, and size defaults.
+- No code changed.
+- Proposed follow-ups (owner to decide):
+  - build ADR 0022;
+  - then ADR 0021 step 1 (recall only), once its open questions are answered;
+  - confirm the `ToolSearch` merge on a real recorded chat.
+- Next step: owner decides ADRs 0021 and 0022.
+
+## 2026-12-01 — Owner decision: ADRs 0021 and 0022 accepted
+- Done: [ADR 0021](decisions/0021-recall-through-mcp.md) (recall through MCP) and [ADR 0022](decisions/0022-deferred-tools-out-of-h0.md) (deferred tools out of h_0) accepted. The owner took the recommendations for 0021's open questions; they're recorded in the ADR:
+  - stdio `liber mcp`;
+  - a per-version hint flag (`LIBER_RECALL_HINTS`, default off);
+  - a plain transcript for summaries;
+  - about 4,000 tokens per page, 3 lines of context, at most 20 matches per call.
+- **The library (question 2) had no recommendation in the draft.** At acceptance it was set to the official MCP Python SDK through its low-level server API, with a hand-written server as the fallback. This is flagged in the ADR for the owner to confirm before the recall build.
+- ARCHITECTURE.md: D3 now says recall goes through an MCP tool (accepted, not built yet), and §14's v2 line points at ADRs 0021 and 0022.
+- Next step (owner asked for it): build ADR 0022. Then ADR 0021.

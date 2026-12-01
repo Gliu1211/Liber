@@ -1,6 +1,6 @@
 # 0018 — Ignore the client's billing header in conversation identity; fold side requests
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-01)
 - Date: 2026-11-23
 - Amends: [ADR 0005](0005-conversation-identity-details.md) (what h_0 covers). D7 is Provisional,
   and ADR 0005's Concerns asked for exactly this kind of dogfooding evidence.

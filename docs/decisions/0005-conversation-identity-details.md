@@ -1,6 +1,6 @@
 # 0005: How D7's hash chain is pinned down (sessions, branches, items)
 
-- Status: Accepted (implements D7, which is itself Provisional)
+- Status: Accepted (implements D7, which is itself Provisional); amended by [ADR 0018](0018-client-header-and-side-requests.md) (what h_0 covers)
 - Date: 2026-11-02
 
 ## Context
