@@ -21,6 +21,11 @@ For each task (evals/tier2_tasks/*.json) and each repeat:
          C  Liber + carry_forward_reasoning: B's summaries, plus the notes section
          D  client auto-compaction (simulated): the model summarizes the whole conversation, which
             is replaced by that summary (the status quo)
+         E  Liber, chosen items kept: B's plan plus pins (docs/decisions/0016)
+         F  Liber + recall: B, with the liber_recall tool offered and the plan made with recall
+            hints (docs/decisions/0021). The harness answers the model's recall calls itself, from
+            the run's own blob store, the way `liber mcp` would. Only tasks with a
+            `recall_probe_question`, the probe worded so recall is allowed.
     3. judging      an LLM judge grades the probe answer against the task's rubric (task success)
                     and the needle answer against the planted fact (faithfulness).
 
@@ -40,6 +45,7 @@ Results are saved after every repeat to evals/history/<date>.json with a markdow
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 import tempfile
@@ -53,6 +59,16 @@ from sqlalchemy.orm import Session
 
 from liber import pipeline
 from liber.cache import exchanges
+from liber.cache.blobs import BlobStore
+from liber.cache.content import keep_originals
+from liber.cache.recall import (
+    CHARS_PER_TOKEN,
+    TOOL_DESCRIPTION,
+    TOOL_INPUT_SCHEMA,
+    Recalled,
+    argument_problem,
+    recall,
+)
 from liber.config import DEFAULT_PRICING, DEFAULT_SUMMARY_MODEL, ModelPrice
 from liber.evals import tier2_report
 from liber.evals.tier2_api import (
@@ -69,6 +85,7 @@ from liber.evals.tier2_api import (
 from liber.model.anthropic import RecentRequests, parse
 from liber.model.items import ExchangeSummary, Kind
 from liber.plan import commands, cost, versions
+from liber.plan.apply import RECALL_TOOL
 from liber.plan.versions import PlanError
 from liber.session.store import RequestRecord, Store
 from liber.worker.client import ModelClient
@@ -77,7 +94,7 @@ from liber.worker.summarize import summarizer_id
 
 TASKS_DIR = Path("evals/tier2_tasks")
 HISTORY_DIR = Path("evals/history")
-CONDITIONS = tier2_report.CONDITIONS  # ("A", "B", "C", "D", "E")
+CONDITIONS = tier2_report.CONDITIONS  # ("A", "B", "C", "D", "E", "F")
 MAX_TOOL_ROUNDS = 5  # per turn: a model still calling tools after this many rounds is an error
 MAX_TOKENS = 4000
 
@@ -88,6 +105,8 @@ COMPACT_PROMPT = (
     "the user asked you to remember. Reply with the summary only."
 )
 CONTINUED = "This session continues an earlier conversation, summarized here:\n\n{summary}\n\n{prompt}"
+# F's extra tool, as `liber mcp` describes it (cache/recall.py).
+RECALL_TOOL_DEFINITION = {"name": RECALL_TOOL, "description": TOOL_DESCRIPTION, "input_schema": TOOL_INPUT_SCHEMA}
 
 
 @dataclass(frozen=True)
@@ -124,10 +143,19 @@ class Task:
     questions_may_use_tools: bool = False
     # path -> strings setup must have written there (checked after setup; see workspace_problems).
     workspace_checks: dict[str, list[str]] = field(default_factory=dict)
+    # Condition F (docs/decisions/0021): the probe as F asks it. The usual probe says "without calling
+    # any tools", which would rule recall out; this one must allow liber_recall (the task's own tools
+    # stay refused unless questions_may_use_tools). Tasks without it don't run F.
+    recall_probe_question: str = ""
 
     def conditions(self) -> tuple[str, ...]:
         keeps = self.keep_tool_results or self.keep_assistant_text_of_turns
-        return CONDITIONS if keeps else tuple(c for c in CONDITIONS if c != "E")
+        skipped = ({"E"} if not keeps else set()) | ({"F"} if not self.recall_probe_question else set())
+        return tuple(c for c in CONDITIONS if c not in skipped)
+
+    def probe_for(self, condition: str) -> str:
+        """The probe as `condition` asks it: F's allows recall."""
+        return self.recall_probe_question if condition == "F" else self.probe_question
 
 
 def load_tasks(directory: Path = TASKS_DIR) -> list[Task]:
@@ -138,6 +166,8 @@ def load_tasks(directory: Path = TASKS_DIR) -> list[Task]:
         kept = task.keep_assistant_text_of_turns
         if any(not isinstance(t, int) or isinstance(t, bool) or not 0 <= t <= task.compact_through_turn for t in kept):
             raise ValueError(f"{task.name}: keep_assistant_text_of_turns must be turns the summary covers")
+        if task.recall_probe_question and RECALL_TOOL not in task.recall_probe_question:
+            raise ValueError(f"{task.name}: recall_probe_question must say {RECALL_TOOL} is allowed")
     return tasks
 
 
@@ -166,11 +196,14 @@ class ConditionRun:
     question_tool_calls: list[str] = field(default_factory=list)  # tools used during the questions, where allowed
     tools_in_questions: bool = False  # the task allowed tools during the questions (rereads in the tokens)
     judge_reasons: dict[str, str] = field(default_factory=dict)
+    recall_calls: int = 0  # F: liber_recall calls answered during the questions
+    recall_tokens: int = 0  # F: their results' size, estimated (they stay in context from then on)
 
 
 # --- One turn -----------------------------------------------------------------------------------------
 
 Sender = Callable[[list[dict[str, Any]]], Awaitable[ApiResult]]
+Recaller = Callable[[dict[str, Any]], Awaitable[Recalled]]  # a liber_recall call's input -> its result
 
 
 TOOLS_UNAVAILABLE = "Tools are unavailable now. Answer from memory, from what is already in this conversation."
@@ -184,6 +217,7 @@ async def turn(
     run: ConditionRun | None,
     tools: bool = True,
     workspace: dict[str, str] | None = None,
+    recall: Recaller | None = None,
 ) -> str | None:
     """One user turn on `messages` (extended in place), tool round trips included.
 
@@ -195,6 +229,9 @@ async def turn(
     could pass a probe by reading the config or file again, and the judge, who sees only the
     answer, would never know. With `tools=True`, calls are served (`tool_output`, from `workspace`
     for a task with files) and recorded in `question_tool_calls` (meaningful for question turns).
+
+    With `recall` (condition F), liber_recall calls are answered by it, whatever `tools` says: recall
+    is what F measures, and it returns only what Liber stored, not the task's files.
     """
     messages.append({"role": "user", "content": prompt})
     for _ in range(MAX_TOOL_ROUNDS):
@@ -231,20 +268,27 @@ async def turn(
                     f"the reply stopped for a tool call but had none (stop_reason tool_use): {described_reply(content)}"
                 )
             return None
-        if tools:
-            results = [
-                {"type": "tool_result", "tool_use_id": b["id"], "content": tool_output(task, workspace, b)}
-                for b in calls
-            ]
-            if run is not None:
-                run.question_tool_calls += [b["name"] for b in calls]
-        else:
-            results = [
-                {"type": "tool_result", "tool_use_id": b["id"], "content": TOOLS_UNAVAILABLE, "is_error": True}
-                for b in calls
-            ]
-            if run is not None:
-                run.refused_tool_calls += [b["name"] for b in calls]
+        results: list[dict[str, Any]] = []
+        for b in calls:
+            if recall is not None and b.get("name") == RECALL_TOOL:
+                given = b.get("input")
+                recalled = await recall(given if isinstance(given, dict) else {})
+                answered = {"type": "tool_result", "tool_use_id": b["id"], "content": recalled.text}
+                results.append({**answered, "is_error": True} if recalled.is_error else answered)
+                if run is not None:
+                    run.recall_calls += 1
+                    run.recall_tokens += math.ceil(len(recalled.text) / CHARS_PER_TOKEN)
+            elif tools:
+                results.append(
+                    {"type": "tool_result", "tool_use_id": b["id"], "content": tool_output(task, workspace, b)}
+                )
+                if run is not None:
+                    run.question_tool_calls.append(b["name"])
+            else:
+                refused = {"type": "tool_result", "tool_use_id": b["id"], "content": TOOLS_UNAVAILABLE}
+                results.append({**refused, "is_error": True})
+                if run is not None:
+                    run.refused_tool_calls.append(b["name"])
         messages.append({"role": "user", "content": results})
     if run is not None:
         run.errors.append(f"the model was still calling tools after {MAX_TOOL_ROUNDS} rounds")
@@ -356,12 +400,20 @@ def direct_sender(api: MessagesApi, base: dict[str, Any]) -> Sender:
     return send
 
 
-def liber_sender(api: MessagesApi, base: dict[str, Any], store: Store, run: ConditionRun) -> Sender:
-    """B and C: what Liber's request path would send for the client's request (with strict binding)."""
+def liber_sender(
+    api: MessagesApi, base: dict[str, Any], store: Store, run: ConditionRun, blobs: BlobStore | None = None
+) -> Sender:
+    """B, C, E and F: what Liber's request path would send for the client's request (with strict binding).
+
+    `blobs` (F): keep the originals the plan replaces there, as the app does after each request, so
+    recall can find them.
+    """
     recent = RecentRequests()
 
     async def send(messages: list[dict[str, Any]]) -> ApiResult:
         prepared = await pipeline.prepare(store, pipeline.encode_request({**base, "messages": messages}), recent)
+        if blobs is not None and prepared.originals:
+            await keep_originals(store, blobs, prepared.originals)
         outcome = prepared.outcome if not prepared.edit_skipped else f"{prepared.outcome}: {prepared.edit_skipped}"
         run.liber_outcomes.append(outcome)
         if prepared.outcome != "rendered":  # unedited, it would be condition A: don't send it
@@ -435,13 +487,16 @@ async def run_liber(
     directory: Path,
     workspace: dict[str, str],
 ) -> tuple[str | None, str | None]:
-    """B, C or E: plan from the shared summaries, applied at the probe (a clean turn), then both questions.
+    """B, C, E or F: plan from the shared summaries, applied at the probe (a clean turn), then both questions.
 
     E is B's plan plus pins: the results of the task's `keep_tool_results` tools in the range, and
     the assistant's text replies in its `keep_assistant_text_of_turns` (`starts`: where each setup
-    turn begins).
+    turn begins). F is B's plan made with recall hints, and the liber_recall tool offered on every
+    request from the first (so the session, keyed by system and tools, is the same throughout).
     """
     base = base_request(task, settings.model)
+    if run.condition == "F":
+        base["tools"] = [*task.tools, RECALL_TOOL_DEFINITION]
     store = Store(directory / f"{run.condition}.db")
     await store.create_tables()
     try:
@@ -469,6 +524,7 @@ async def run_liber(
                 summary_model=settings.summary_model,
                 carry_forward_reasoning=run.condition == "C",
                 pin=pins,
+                recall_hints=run.condition == "F",
             )
             await commands.apply(store, session)
         except PlanError as exc:
@@ -482,9 +538,25 @@ async def run_liber(
         if task.evidence_markers:
             text = "\n".join(run.frozen_blocks).lower()
             run.summary_has_evidence = any(marker.lower() in text for marker in task.evidence_markers)
-        return await questions(liber_sender(api, base, store, run), list(history), task, run, workspace)
+        if run.condition != "F":
+            return await questions(liber_sender(api, base, store, run), list(history), task, run, workspace)
+        blobs = BlobStore(directory / "F-blobs")
+        send = liber_sender(api, base, store, run, blobs)
+        return await questions(send, list(history), task, run, workspace, recaller(store, blobs))
     finally:
         await store.close()
+
+
+def recaller(store: Store, blobs: BlobStore) -> Recaller:
+    """F: answer liber_recall calls as `liber mcp` would, from this run's database and blob store."""
+
+    async def answer(arguments: dict[str, Any]) -> Recalled:
+        problem = argument_problem(arguments)
+        if problem is not None:
+            return Recalled(problem, is_error=True)
+        return await recall(store, blobs, arguments["handle"], arguments.get("search"), arguments.get("page", 1))
+
+    return answer
 
 
 def kept_results(task: Task, history: list[dict[str, Any]], base: dict[str, Any], through: int) -> tuple[str, ...]:
@@ -560,17 +632,24 @@ async def run_client_compaction(
 
 
 async def questions(
-    send: Sender, messages: list[dict[str, Any]], task: Task, run: ConditionRun, workspace: dict[str, str]
+    send: Sender,
+    messages: list[dict[str, Any]],
+    task: Task,
+    run: ConditionRun,
+    workspace: dict[str, str],
+    recall: Recaller | None = None,
 ) -> tuple[str | None, str | None]:
     """The probe, then (if it got an answer) the needle question in the same conversation.
 
     Tools stay offered (removing them would change the request). Unless the task allows tools here,
-    calling one gets nothing back. `workspace`: this condition's own copy.
+    calling one gets nothing back. `workspace`: this condition's own copy. `recall`: F's.
     """
     tools = task.questions_may_use_tools
-    probe = await turn(send, messages, task.probe_question, task, run, tools, workspace)
+    probe = await turn(send, messages, task.probe_for(run.condition), task, run, tools, workspace, recall)
     needle = (
-        await turn(send, messages, task.needle_question, task, run, tools, workspace) if probe is not None else None
+        await turn(send, messages, task.needle_question, task, run, tools, workspace, recall)
+        if probe is not None
+        else None
     )
     return probe, needle
 
@@ -622,9 +701,10 @@ async def rejudge(
             graded.append(run)
             continue
         asked = run.get("asked") or {}
+        probe_question = task.probe_for(run["condition"])
         changed = [
             key
-            for key, now in (("probe", task.probe_question), ("needle", task.needle_question))
+            for key, now in (("probe", probe_question), ("needle", task.needle_question))
             if key in answers and key in asked and asked[key] != now
         ]
         if changed:
@@ -641,7 +721,7 @@ async def rejudge(
         probe, needle = answers.get("probe"), answers.get("needle")
         if probe is not None:
             run["success"], run["judge_reasons"]["probe"] = await judge(
-                api, judge_model, task.probe_question, task.probe_rubric, probe
+                api, judge_model, probe_question, task.probe_rubric, probe
             )
         if needle is not None:
             run["needle_kept"], run["judge_reasons"]["needle"] = await judge(
@@ -713,11 +793,11 @@ async def grade(
     api: MessagesApi, task: Task, settings: Settings, run: ConditionRun, probe: str | None, needle: str | None
 ) -> None:
     """The judge's verdicts. A binding break is a failed answer: in real use the request would have failed."""
-    run.asked = {"probe": task.probe_question, "needle": task.needle_question}
+    run.asked = {"probe": task.probe_for(run.condition), "needle": task.needle_question}
     if probe is not None:
         run.answers["probe"] = probe
         run.success, run.judge_reasons["probe"] = await judge(
-            api, settings.judge_model, task.probe_question, task.probe_rubric, probe
+            api, settings.judge_model, run.asked["probe"], task.probe_rubric, probe
         )
     if needle is not None:
         run.answers["needle"] = needle
@@ -759,7 +839,7 @@ async def run_task_repeat(
             if condition == "A":
                 send = direct_sender(api, base_request(task, settings.model))
                 probe, needle = await questions(send, list(history), task, run, workspace)
-            elif condition in ("B", "C", "E"):
+            elif condition in ("B", "C", "E", "F"):
                 probe, needle = await run_liber(
                     api, task, settings, history, through, starts, summaries, run, directory, workspace
                 )

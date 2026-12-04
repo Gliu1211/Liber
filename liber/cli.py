@@ -1,4 +1,5 @@
-"""Command-line entry point: `liber serve` starts the proxy, `liber plan ...` edits plans (ARCHITECTURE.md §1, §4, §11).
+"""Command-line entry point: `liber serve` starts the proxy, `liber plan ...` edits plans,
+`liber mcp` serves the recall tool to an MCP client (ARCHITECTURE.md §1, §4, §11; docs/decisions/0021).
 
 Kept separate from app.py so that building the app (tests) never starts a server. Later
 sessions add more subcommands here (`liber purge` from §11).
@@ -37,11 +38,21 @@ def main(argv: list[str] | None = None) -> None:
     serve.add_argument("--host", help="interface to bind (default 127.0.0.1)")
     serve.add_argument("--port", type=int, help="port to listen on (default 8484)")
     add_plan_commands(commands)
+    commands.add_parser(
+        "mcp", help="serve the liber_recall tool over stdio, for an MCP client (claude mcp add liber -- liber mcp)"
+    )
     args = parser.parse_args(argv)
 
     settings = Settings()
     if args.command == "plan":
         raise SystemExit(run_plan_command(args, settings))
+    if args.command == "mcp":
+        # Imported here, not at the top: the MCP SDK adds about half a second to every start, and
+        # only this command uses it.
+        from liber import mcp_server
+
+        mcp_server.run(settings)
+        return
     if args.host:
         settings = settings.model_copy(update={"host": args.host})
     if args.port:
@@ -112,6 +123,7 @@ def run_plan_command(args: argparse.Namespace, settings: Settings) -> int:
                     args.note,
                     summary_model=settings.summary_model,
                     carry_forward_reasoning=settings.carry_forward_reasoning,
+                    recall_hints=settings.recall_hints,
                     pin=tuple(args.pin),
                 )
             if args.plan_command == "suggest":

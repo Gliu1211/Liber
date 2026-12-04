@@ -42,7 +42,7 @@ from typing import Any
 import structlog
 
 from liber.model.anthropic import ParsedRequest, RecentRequests, RequestShapeError, parse, render
-from liber.model.items import Item, OperationKind
+from liber.model.items import Item, Kind, OperationKind
 from liber.model.validate import Violation, validate
 from liber.plan import policy, thinking, versions
 from liber.plan.apply import PlanNotApplicable
@@ -69,7 +69,8 @@ class Prepared:
     overhead_ms: float | None = None
     plan_version: int | None = None  # the plan version rendered (None: no plan)
     edit_skipped: str | None = None  # why a plan wasn't used, or its edit wasn't sent
-    offloaded: list[Item] = field(default_factory=list)  # items whose originals go to the blob store
+    # Items whose originals go to the blob store: offloaded, and summarized (docs/decisions/0021).
+    originals: list[Item] = field(default_factory=list)
     betas: tuple[str, ...] = ()  # beta values to merge into the anthropic-beta header (edited requests)
     context_share: float | None = None  # estimated share of the model's context window (§6)
     parsed: ParsedRequest | None = None  # the client's request as items, for the background worker (§9)
@@ -123,7 +124,7 @@ async def prepare(
         used = chosen.version
         if used.number:
             prepared.plan_version = used.number
-            prepared.offloaded = offloaded_items(parsed, used)
+            prepared.originals = original_items(parsed, used)
 
         if prepared.violations:
             return finish(prepared, started, raw_body, edited_session)  # "fallback": the violations say why
@@ -240,15 +241,20 @@ def needs_activation_point(state: versions.PlanState, used: versions.PlanVersion
     )
 
 
-def offloaded_items(parsed: ParsedRequest, version: versions.PlanVersion) -> list[Item]:
-    """This request's items that the plan offloads, so their originals can be stored (§4)."""
+def original_items(parsed: ParsedRequest, version: versions.PlanVersion) -> list[Item]:
+    """This request's items whose originals the plan replaces, so they can be stored (§4).
+
+    Offloaded items, for the dashboard's restore and for recall, and the items of summarized
+    ranges, for recall (docs/decisions/0021): recall then doesn't depend on LIBER_RECORD_BODIES.
+    Thinking blocks aren't kept: recall leaves them out, and they can be large.
+    """
     ids = {
         item_id
         for operation in version.plan.operations
-        if operation.kind is OperationKind.OFFLOAD
+        if operation.kind in (OperationKind.OFFLOAD, OperationKind.SUMMARIZE)
         for item_id in operation.item_ids
     }
-    return [item for item in parsed.items if item.id in ids]
+    return [item for item in parsed.items if item.id in ids and item.kind is not Kind.THINKING]
 
 
 def encode_request(request: dict[str, Any]) -> bytes:

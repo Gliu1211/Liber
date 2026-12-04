@@ -237,6 +237,39 @@ async def test_render_determinism_catches_a_render_that_varies(monkeypatch: pyte
     assert result.metrics["render_determinism"].value == 0.0
 
 
+async def test_render_determinism_and_prefix_stability_also_hold_with_recall_hints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # docs/decisions/0021: the standard plans are checked with recall hints off and on. A render
+    # that varies, or rewrites the frozen prefix, only when a plan names liber_recall must show.
+    real_render = tier1.render
+
+    def varies_with_hints(parsed: Any, plan: Any, stale: int = 0) -> dict[str, Any]:
+        rendered = real_render(parsed, plan, stale)
+        if any(operation.recall_hints for operation in plan.operations):
+            rendered["metadata"] = {"nonce": random.random()}
+            rendered["messages"] = [{**rendered["messages"][0], "content": "rewritten"}, *rendered["messages"][1:]]
+        return rendered
+
+    monkeypatch.setattr(tier1, "render", varies_with_hints)
+
+    result = await tier1.evaluate(SESSIONS)
+
+    assert 0.0 < result.metrics["render_determinism"].value < 1.0  # requests without a plan are unaffected
+    assert result.metrics["prefix_stability"].value == 0.0
+
+
+def test_standard_plans_with_hints_differ_only_in_the_hint_text() -> None:
+    session = next(s for s in load_sessions(SESSIONS) if s.name == "long_agentic_101")
+    plain, hinted = tier1.standard_plan(session), tier1.standard_plan(session, recall_hints=True)
+
+    assert plain is not None and hinted is not None
+    assert [op.item_ids for op in plain.first + plain.second] == [op.item_ids for op in hinted.first + hinted.second]
+    assert all(not op.recall_hints for op in plain.first + plain.second)
+    assert all(op.recall_hints for op in hinted.first + hinted.second)
+    assert hinted.first[0].summary is not None and "liber_recall" in hinted.first[0].summary
+
+
 async def test_validity_rate_catches_a_render_that_breaks_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     # Validity is measured on what the request path itself rendered, so that's what is broken here.
     real_render = pipeline.render

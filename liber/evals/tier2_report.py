@@ -16,6 +16,9 @@ each as mean, min, max and standard deviation ("spread"). Then the three compari
     C vs B   how much carry-forward notes recover      success(C) - success(B)
     B/C vs D whether Liber beats client compaction     success(B) - success(D), success(C) - success(D)
 
+and the ones for conditions E and F: A vs E, E vs B, E vs D (chosen items kept, ADR 0016), and
+F vs B, A vs F (what recall recovers and what it leaves, ADR 0021; F also lists its recalls),
+
 each with the input-token change, per task, and averaged separately over reasoning-dependent tasks
 and the others (a factual task would otherwise water down what dropping thinking costs).
 `trends` reads every history file for success and input tokens per task and condition over time.
@@ -35,6 +38,7 @@ CONDITION_NAMES = {
     "C": "Liber + carry_forward_reasoning",
     "D": "client auto-compaction (simulated)",
     "E": "Liber, chosen items kept",  # docs/decisions/0016; only tasks with keep_tool_results
+    "F": "Liber + recall",  # docs/decisions/0021; only tasks with a recall_probe_question
 }
 CONDITIONS = tuple(CONDITION_NAMES)
 COMPARISONS = (
@@ -45,6 +49,8 @@ COMPARISONS = (
     ("A vs E", "A", "E", "what keeping chosen items leaves unrecovered"),
     ("E vs B", "E", "B", "the value of choosing what to keep"),
     ("E vs D", "E", "D", "what client compaction can't do"),
+    ("F vs B", "F", "B", "what recall recovers"),
+    ("A vs F", "A", "F", "what recall leaves unrecovered"),
 )
 
 
@@ -315,6 +321,14 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
     if refused:
         lines += ["", "## Tool calls refused during the questions", ""]
         lines += [f"- {task} {condition} #{repeat}: {', '.join(calls)}" for task, condition, repeat, calls in refused]
+    # Condition F: how often the model recalled, and how much that added (it stays in context).
+    recalls = [r for r in runs if r["condition"] == "F" and r.get("recall_calls")]
+    if recalls:
+        lines += ["", "## Recalls (condition F)", ""]
+        lines += [
+            f"- {r['task']} F #{r['repeat']}: {r['recall_calls']} recall(s), about {r.get('recall_tokens', 0):,} tokens"
+            for r in recalls
+        ]
     # Tasks that allow tools during the questions: rereads are part of the answer's cost (their requests
     # are in the token columns), so list who reread what.
     allowed = [r for r in runs if r.get("tools_in_questions")]

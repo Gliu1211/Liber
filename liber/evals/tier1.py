@@ -20,8 +20,12 @@ Metrics (definitions in docs/decisions/0006-tier1-metric-definitions.md):
     round_trip_identity  empty plan reproduces the request, key order too    (must stay 1.0)
     fallback_rate        requests the pipeline forwarded untouched instead   (must not rise)
     token_reduction      1 - estimated tokens sent / tokens received         (0 until Session 4)
-    prefix_stability     placeholder 1.0 until compaction exists (Session 4)
+    prefix_stability     a minor compaction keeps the frozen prefix's bytes (D5)
     render_determinism   rendering the same request twice gives the same bytes (ADR 0004 A2)
+
+prefix_stability and render_determinism are checked with recall hints off and on
+(docs/decisions/0021): a request counts only if both hold. The request path itself runs with them
+off, Liber's default.
     p95_overhead_ms      §3 steps 2-5 on the request path; its tolerance is the budget left
 """
 
@@ -137,16 +141,18 @@ def fixture_summaries(count: int) -> tuple[ExchangeSummary, ...]:
     )
 
 
-def standard_plan(session: SessionFixture) -> StandardPlan | None:
+def standard_plan(session: SessionFixture, recall_hints: bool = False) -> StandardPlan | None:
     """The standard plan for `session`, from its final request (item ids don't change as it grows).
 
     None for a session with fewer than three exchanges: there would be nothing live left.
+    `recall_hints`: the same plan with its texts naming liber_recall (docs/decisions/0021).
     """
     items = parse(session.request).items
     starts = exchange_starts(session.request["messages"])
     if len(starts) < 3:
         return None
-    first = [summarize_operation(items, 0, starts[1] - 1, block_number=1, summaries=fixture_summaries(1))]
+    summaries = fixture_summaries(1)
+    first = [summarize_operation(items, 0, starts[1] - 1, 1, summaries, recall_hints=recall_hints)]
     large = tuple(
         item.id
         for item in items
@@ -155,8 +161,11 @@ def standard_plan(session: SessionFixture) -> StandardPlan | None:
         and starts[1] <= item.msg_index < starts[2]
     )
     if large:
-        first.append(Operation(kind=OperationKind.OFFLOAD, item_ids=large, note="large tool result"))
-    second = (summarize_operation(items, starts[1], starts[2] - 1, block_number=2, summaries=fixture_summaries(1)),)
+        offload = Operation(
+            kind=OperationKind.OFFLOAD, item_ids=large, note="large tool result", recall_hints=recall_hints
+        )
+        first.append(offload)
+    second = (summarize_operation(items, starts[1], starts[2] - 1, 2, summaries, recall_hints=recall_hints),)
     return StandardPlan(tuple(first), second)
 
 
@@ -213,6 +222,8 @@ def keeps_frozen_prefix(body: bytes, plan: StandardPlan) -> bool:
     before = pipeline.encode_request(render(parse(json.loads(body)), plan.version(1)))
     after = pipeline.encode_request(render(parse(json.loads(body)), plan.version(2)))
     last_frozen = pipeline.encode_request({"type": "text", "text": plan.first[0].summary})
+    if last_frozen not in before:
+        return False  # version 1 lost its own frozen block: nothing it rendered can be trusted
     end = before.index(last_frozen) + len(last_frozen)
     return after.startswith(before[:end])
 
@@ -248,6 +259,8 @@ async def evaluate(sessions_dir: Path, budget_ms: float = OVERHEAD_BUDGET_MS) ->
         requests += replayed
 
     plans = {session.name: plan for session in sessions if (plan := standard_plan(session)) is not None}
+    # The same plans with recall hints on: checked for determinism and prefix stability too.
+    hinted = {session.name: plan for session in sessions if (plan := standard_plan(session, True)) is not None}
     runs = [await run_request_path(requests, plans) for _ in range(TIMING_RUNS)]
     prepared = runs[0]  # outcomes don't depend on timing; the first run is the one traced
     # Each request is checked with the plan version the request path rendered it with.
@@ -256,15 +269,20 @@ async def evaluate(sessions_dir: Path, budget_ms: float = OVERHEAD_BUDGET_MS) ->
         for r, p in zip(requests, prepared, strict=True)
     ]
     checks = [check_render(request.body, plan) for request, plan in zip(requests, used, strict=True)]
+    with_hints = [
+        check_render(r.body, hinted[r.session].version(p.plan_version)) if r.session in hinted else check
+        for r, p, check in zip(requests, prepared, checks, strict=True)
+    ]
     # Minor compactions: every request rendered with version 2, against version 1 (D5).
     compacted = [
         keeps_frozen_prefix(request.body, plans[request.session])
+        and keeps_frozen_prefix(request.body, hinted[request.session])
         for request, result in zip(requests, prepared, strict=True)
         if result.plan_version == 2
     ]
 
     trace: list[dict[str, Any]] = []
-    for request, check, result in zip(requests, checks, prepared, strict=True):
+    for request, check, hinted_check, result in zip(requests, checks, with_hints, prepared, strict=True):
         trace.append(
             {
                 "session": request.session,
@@ -285,6 +303,7 @@ async def evaluate(sessions_dir: Path, budget_ms: float = OVERHEAD_BUDGET_MS) ->
                 "violations": [str(v) for v in result.violations],
                 "round_trip": check.round_trip,
                 "deterministic": check.deterministic,
+                "deterministic_with_hints": hinted_check.deterministic,
                 "rendered_sha256": check.rendered_sha256,
                 "tokens_before": check.tokens_before,
                 "tokens_after": tokens_sent(result, check.tokens_before),
@@ -330,13 +349,14 @@ async def evaluate(sessions_dir: Path, budget_ms: float = OVERHEAD_BUDGET_MS) ->
             "higher",
             0.0,
             "Share of requests rendered after a minor compaction (plan version 2) whose bytes up to "
-            "the end of version 1's frozen blocks are unchanged (D5).",
+            "the end of version 1's frozen blocks are unchanged (D5), with recall hints off and on.",
         ),
         "render_determinism": Metric(
-            ratio(sum(check.deterministic for check in checks), total),
+            ratio(sum(a.deterministic and b.deterministic for a, b in zip(checks, with_hints, strict=True)), total),
             "higher",
             0.0,
-            "Share of requests that render to identical bytes when rendered twice (ADR 0004 A2).",
+            "Share of requests that render to identical bytes when rendered twice (ADR 0004 A2), "
+            "with recall hints off and on (docs/decisions/0021).",
         ),
         "p95_overhead_ms": Metric(
             round(overhead, 3),

@@ -1,6 +1,8 @@
-"""The content-addressed cache for offloaded originals: content hash -> blob path (ARCHITECTURE.md §7).
+"""The content-addressed cache for replaced originals: content hash -> blob path (ARCHITECTURE.md §7).
 
-Hashes never change, so an entry stays valid in every session that contains the same content.
+Originals are those of offloaded items and of summarized ranges (docs/decisions/0021); recall
+reads them back (cache/recall.py). Hashes never change, so an entry stays valid in every session
+that contains the same content.
 The worker's exact token counts, summaries and topics are kept per exchange, and per model,
 in cache/exchanges.py (docs/decisions/0013).
 """
@@ -47,7 +49,8 @@ def record_blob(db: Connection, content_hash: str, blob_path: str, now: datetime
 
 
 async def keep_originals(store: Store, blobs: BlobStore, items: list[Item]) -> int:
-    """Store offloaded items' originals and note where they are. Returns how many were stored.
+    """Store the originals of offloaded and summarized items and note where they are. Returns how
+    many are stored (already there or written now).
 
     For the app's background tasks: file writes happen in a worker thread, never on the
     request path. An intact blob is left alone; each item is handled on its own, so one failure
@@ -61,7 +64,7 @@ async def keep_originals(store: Store, blobs: BlobStore, items: list[Item]) -> i
                 data = chain.canonical_block(item.block).encode("utf-8")  # what content_hash covers
                 stored.append((item.content_hash, str(blobs.put(item.content_hash, data))))
             except Exception as exc:
-                log.warning("offloaded_original_not_stored", content_hash=item.content_hash, error=type(exc).__name__)
+                log.warning("original_not_stored", content_hash=item.content_hash, error=type(exc).__name__)
         return stored
 
     stored = await asyncio.to_thread(write_all)

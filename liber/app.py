@@ -97,7 +97,10 @@ def create_app(
     app.state.pending_writes = set()
     # The latest request of each recent conversation, so the next one only hashes what's new (ADR 0007).
     app.state.recent_requests = RecentRequests()
-    app.state.blobs = BlobStore(settings.blobs_dir)  # offloaded originals (§4)
+    app.state.blobs = BlobStore(settings.blobs_dir)  # offloaded and summarized originals (§4, ADR 0021)
+    # (session, plan version) pairs whose originals are all stored: every request of a version
+    # carries the same originals, so they're written once, not read back on every request.
+    app.state.originals_kept = set()
     app.state.plan_policy = plan_policy(settings)  # §6 break points
     # Order matters: the specific routes first, then the catch-all for everything else.
     app.include_router(dashboard_router)  # /liber/..., §10: never forwarded upstream
@@ -116,7 +119,7 @@ async def proxy_messages(request: Request) -> Response:
     # §3 steps 2-5. prepare() never raises; on any problem it hands back the client's own bytes.
     prepared = await prepare(app.state.store, body, app.state.recent_requests, app.state.plan_policy)
     record = start_record(request, body, prepared, settings.record_bodies)
-    if prepared.offloaded:
+    if prepared.originals:
         spawn_keep_originals(app, prepared)
     if app.state.worker is not None and prepared.session_id and prepared.parsed is not None:
         app.state.worker.submit(prepared.session_id, prepared.parsed)  # instant; never raises (§9)
@@ -300,17 +303,24 @@ async def _write(app: FastAPI, record: RequestRecord) -> None:
 
 
 def spawn_keep_originals(app: FastAPI, prepared: Prepared) -> None:
-    """Store the originals of the items this request's plan offloads, in a background task (§4)."""
-    task = asyncio.create_task(_keep_originals(app, prepared))
+    """Store the originals of the items this request's plan replaces, in a background task (§4,
+    docs/decisions/0021), unless this plan version's are already stored."""
+    version = (prepared.session_id, prepared.plan_version)
+    if version in app.state.originals_kept:
+        return
+    task = asyncio.create_task(_keep_originals(app, prepared, version))
     app.state.pending_writes.add(task)
     task.add_done_callback(app.state.pending_writes.discard)
 
 
-async def _keep_originals(app: FastAPI, prepared: Prepared) -> None:
+async def _keep_originals(app: FastAPI, prepared: Prepared, version: tuple[str | None, int | None]) -> None:
     try:
-        await keep_originals(app.state.store, app.state.blobs, prepared.offloaded)
+        stored = await keep_originals(app.state.store, app.state.blobs, prepared.originals)
     except Exception:
-        log.exception("keeping_offloaded_originals_failed", session_id=prepared.session_id)
+        log.exception("keeping_originals_failed", session_id=prepared.session_id)
+        return
+    if stored == len(prepared.originals):  # one failed: try again on the version's next request
+        app.state.originals_kept.add(version)
 
 
 async def wait_for_pending_writes(app: FastAPI) -> None:

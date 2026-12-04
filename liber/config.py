@@ -153,6 +153,17 @@ class Settings(BaseSettings):
     # "earlier decisions and why" section to the frozen block. Off unless Tier 2 shows it helps.
     carry_forward_reasoning: bool = False
 
+    # Recall (docs/decisions/0021): `liber mcp` serves the liber_recall tool. With recall_hints, new
+    # plan versions' pointer notes and frozen blocks name it (fixed per operation, so applied
+    # versions keep their bytes). Off by default: naming a tool the client doesn't have would only
+    # confuse the model, so turn it on once `claude mcp add liber -- liber mcp` is set up.
+    recall_hints: bool = False
+    # What one recall returns: pages of about this many tokens; with a search, this many lines of
+    # context around each matching line and at most this many matches. Starting points, to tune.
+    recall_page_tokens: int = Field(default=4000, ge=100)
+    recall_context_lines: int = Field(default=3, ge=0)
+    recall_max_matches: int = Field(default=20, ge=1)
+
     log_level: str = "INFO"
 
     @property
@@ -161,5 +172,5 @@ class Settings(BaseSettings):
 
     @property
     def blobs_dir(self) -> Path:
-        """Offloaded content, by hash (cache/blobs.py)."""
+        """Offloaded and summarized originals, by hash (cache/blobs.py)."""
         return self.data_dir / "blobs"

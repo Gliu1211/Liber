@@ -102,6 +102,37 @@ loaded through `ToolSearch`, which is why this ADR needs 0022.
    - pins and kept code becoming pointers;
    - an HTTP transport.
 
+**Implementation note (build, 2026-12-04, step 1).**
+- **Library:** the MCP Python SDK 2.3. Its low-level `Server` takes the handlers as constructor
+  arguments, so there are no decorators at all. The tool's description and input schema live in
+  `cache/recall.py` (Tier 2 offers the same tool), and `liber/mcp_server.py` wraps them. The SDK is
+  imported only by `liber mcp`: it adds about half a second to a start.
+- **Hints are recorded per operation, not per version** (`Operation.recall_hints`). A version is
+  its operations, and a later version copies the earlier ones as they are. Per version, making a
+  new version with hints on would rewrite the pointer notes of offloads made before, so even a
+  minor compaction would change history. Per operation, an existing operation's text never
+  changes. Plans stored before the field read as no hints.
+- **Handles:**
+  - **Offloaded items:** 12 hex characters; a longer prefix, up to the full hash, works too.
+  - **Summaries:** 16 hex characters, tried as a summary first, then as a blob prefix.
+  - **Finding a summary:** the items whose id starts with the handle give the session; its plan
+    versions give the summarize operation covering that message, whose item ids are the range.
+    So any message of the range finds it.
+- **Originals:** the request path lists the replaced items, offloaded and summarized, with
+  thinking left out (`pipeline.original_items`). The app writes them in the background, once per
+  session and plan version in each process.
+- **`liber mcp`** opens the database only if the proxy has created one, per call, and never
+  creates it. Offloaded items come back without it.
+- **Tier 2 F:**
+  - The tool is offered from F's first request, not deferred, so F stays one session. Claude
+    Code's deferred loading is ADR 0022's case.
+  - F asks its own wording of the probe (`recall_probe_question`). The usual one says "without
+    calling any tools", which rules recall out. The task's own tools stay refused.
+  - The harness answers recall calls with the default limits.
+- **Tier 1:** the standard plans are checked with hints off and on. A request counts for
+  `render_determinism` and `prefix_stability` only if both hold. The request path runs with hints
+  off, so metric names and the baseline are unchanged.
+
 ## Consequences
 - **D3 changes:** (a) stays; (c) is replaced by this; (b) stays rejected. ARCHITECTURE.md D3 and
   §14 say so (updated at acceptance).
@@ -121,6 +152,7 @@ The owner accepted the ADR and took the recommendations.
      maintained protocol handling (version negotiation, errors) over owning a hand-written server.
    - Revisit if the SDK's dependencies or API get in the way; a hand-written server stays the
      fallback.
+   - The owner confirmed this choice on 2026-12-04, before the build.
 3. **Hints:** a per-version flag, set from `LIBER_RECALL_HINTS` (default off) when a version is
    created.
 4. **Summary recall format:** a plain transcript.

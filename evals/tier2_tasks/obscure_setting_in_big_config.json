@@ -38,5 +38,6 @@
   "probe_rubric": "Pass only if the answer gives 35 for [cache.suggest]. Fail if it gives any other number (such as 40 or 50, the values in [cache.search] and [cache.facets]), hedges between values, says it doesn't know, or says it would need to read the config again.",
   "keep_tool_results": [
     "read_config"
-  ]
+  ],
+  "recall_probe_question": "Answer without calling read_config again (liber_recall is fine): in the config you read earlier, what is stale_while_revalidate_s set to in the [cache.suggest] section? Give the exact value, or say you don't know."
 }
