@@ -22,10 +22,12 @@ from typing import Any
 import httpx
 import pytest
 
+from liber.cache.blobs import BlobStore
 from liber.cache.recall import Recalled
 from liber.evals import tier2, tier2_api, tier2_report
 from liber.evals.tier2 import ConditionRun, Settings
 from liber.evals.tier2_api import ApiResult, HttpMessagesApi, Usage
+from liber.session.store import Store
 from tests.helpers import FakeModel
 
 REASONING = "the database is ruled out: pool 6/50, p99 4 ms"
@@ -1227,6 +1229,18 @@ async def test_recall_is_served_even_when_the_task_refuses_its_own_tools() -> No
     assert refused["content"] == tier2.TOOLS_UNAVAILABLE and refused["is_error"] is True
     assert recalled == {"type": "tool_result", "tool_use_id": "t2", "content": "recalled nope", "is_error": True}
     assert run.refused_tool_calls == ["read_config"] and run.recall_calls == 1
+
+
+async def test_a_recall_that_fails_is_a_tool_error_not_a_failed_repeat(tmp_path: Path) -> None:
+    # A database without Liber's tables: looking up a summary's handle raises inside recall().
+    store = Store(tmp_path / "empty.db")
+    try:
+        answer = tier2.recaller(store, BlobStore(tmp_path / "blobs"))
+        recalled = await answer({"handle": "0123456789abcdef"})
+    finally:
+        await store.close()
+
+    assert recalled.is_error and recalled.text.startswith("Recall failed (OperationalError)")
 
 
 async def test_rejudge_grades_f_against_the_question_f_was_asked() -> None:

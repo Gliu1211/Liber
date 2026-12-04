@@ -7,6 +7,7 @@ subprocess over stdio, the way Claude Code starts it (`claude mcp add liber -- l
 import hashlib
 import os
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,28 @@ async def test_without_a_database_offloaded_items_still_come_back(settings: Sett
 
     assert not result.is_error
     assert not settings.db_path.exists()  # recall never creates the proxy's database
+
+
+async def test_a_database_recall_cant_read_is_a_tool_error(settings: Settings) -> None:
+    # A database file without Liber's tables (say, from a much older Liber): a summary's handle
+    # needs it, so the call fails, as a readable tool error; the server keeps serving.
+    settings.db_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.db_path.write_bytes(b"")
+    digest = stored_text(settings, "still here")
+
+    async with Client(build_server(settings)) as client:
+        failed = await client.call_tool("liber_recall", {"handle": "0123456789abcdef"})
+        offloaded = await client.call_tool("liber_recall", {"handle": digest[:12]})
+
+    assert failed.is_error
+    assert "Recall failed (OperationalError)" in failed.content[0].text  # type: ignore[union-attr]
+    assert not offloaded.is_error and "still here" in offloaded.content[0].text  # type: ignore[union-attr]
+
+
+async def test_the_server_reports_the_installed_version(settings: Settings) -> None:
+    async with Client(build_server(settings)) as client:
+        assert client.server_info.name == "liber"  # type: ignore[union-attr]
+        assert client.server_info.version == version("liber")  # type: ignore[union-attr]
 
 
 async def test_settings_size_the_pages(settings: Settings) -> None:

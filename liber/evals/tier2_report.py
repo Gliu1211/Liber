@@ -17,7 +17,9 @@ each as mean, min, max and standard deviation ("spread"). Then the three compari
     B/C vs D whether Liber beats client compaction     success(B) - success(D), success(C) - success(D)
 
 and the ones for conditions E and F: A vs E, E vs B, E vs D (chosen items kept, ADR 0016), and
-F vs B, A vs F (what recall recovers and what it leaves, ADR 0021; F also lists its recalls),
+F vs B, A vs F (what recall recovers and what it leaves, ADR 0021; F also lists its recalls).
+F's input tokens include its recalls' results, the tool's definition and the hint lines, so
+"F vs B" prices recall as a whole, not the recalled text alone,
 
 each with the input-token change, per task, and averaged separately over reasoning-dependent tasks
 and the others (a factual task would otherwise water down what dropping thinking costs).
@@ -325,6 +327,11 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
     recalls = [r for r in runs if r["condition"] == "F" and r.get("recall_calls")]
     if recalls:
         lines += ["", "## Recalls (condition F)", ""]
+        lines += [
+            "F's input tokens include these results, the tool's definition and the hint lines: "
+            '"F vs B" prices recall as a whole. The tokens below are the results alone.',
+            "",
+        ]
         lines += [
             f"- {r['task']} F #{r['repeat']}: {r['recall_calls']} recall(s), about {r.get('recall_tokens', 0):,} tokens"
             for r in recalls

@@ -259,7 +259,8 @@ async def evaluate(sessions_dir: Path, budget_ms: float = OVERHEAD_BUDGET_MS) ->
         requests += replayed
 
     plans = {session.name: plan for session in sessions if (plan := standard_plan(session)) is not None}
-    # The same plans with recall hints on: checked for determinism and prefix stability too.
+    # The same plans with recall hints on: checked for determinism and prefix stability too. A
+    # session with no standard plan has nothing to hint, so its hints-off check stands for both.
     hinted = {session.name: plan for session in sessions if (plan := standard_plan(session, True)) is not None}
     runs = [await run_request_path(requests, plans) for _ in range(TIMING_RUNS)]
     prepared = runs[0]  # outcomes don't depend on timing; the first run is the one traced

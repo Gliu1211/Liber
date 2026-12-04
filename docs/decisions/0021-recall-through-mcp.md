@@ -118,9 +118,11 @@ loaded through `ToolSearch`, which is why this ADR needs 0022.
   - **Finding a summary:** the items whose id starts with the handle give the session; its plan
     versions give the summarize operation covering that message, whose item ids are the range.
     So any message of the range finds it.
-- **Originals:** the request path lists the replaced items, offloaded and summarized, with
-  thinking left out (`pipeline.original_items`). The app writes them in the background, once per
-  session and plan version in each process.
+- **Originals:** the replaced items, offloaded and summarized, with thinking left out
+  (`Prepared.originals`). The app lists them once per session and plan version in each process,
+  and writes them in the background: a version renders only for a request that has all its
+  items, so each of its requests replaces the same ones. The blob paths are noted 200 per transaction, so
+  a long range doesn't hold the write lock that the request path's `identify()` needs.
 - **`liber mcp`** opens the database only if the proxy has created one, per call, and never
   creates it. Offloaded items come back without it.
 - **Tier 2 F:**

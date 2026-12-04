@@ -128,7 +128,9 @@ async def recall(
     """
     handle = handle.strip().strip("\"'`").lower()  # models sometimes quote it as the note does
     if not HANDLE.fullmatch(handle):
-        return Recalled(f"{handle or 'An empty handle'} isn't a recall handle. {WHAT_A_HANDLE_IS}", is_error=True)
+        # Echoed so the model sees its mistake, but cut short: it could have passed anything.
+        shown = handle if len(handle) <= 80 else handle[:80] + "…"
+        return Recalled(f"{shown or 'An empty handle'} isn't a recall handle. {WHAT_A_HANDLE_IS}", is_error=True)
     found = await original_text(store, blobs, handle)
     if isinstance(found, Recalled):
         return found
@@ -178,6 +180,10 @@ def summarized_range(db: Session, handle: str) -> list[ItemRecord] | None:
     that message's items through the primary key's index. The plan versions of their session say
     which summary covers them; a summary is copied unchanged into later versions, so the first
     version that has it is as good as any.
+
+    One session is looked at, and one is enough: a chain hash covers the whole history up to its
+    message, and identify() puts any request whose history it already knows into that history's
+    session (as a branch if it goes on differently), so a message belongs to one session.
     """
     lowest, beyond = f"{handle}-", f"{handle}."
     in_message = select(ItemRecord.session_id).where(ItemRecord.id >= lowest, ItemRecord.id < beyond).limit(1)
@@ -241,14 +247,18 @@ def block_text(block: Any, tool_name: str | None = None) -> str:
 
 
 def result_text(content: Any) -> str:
+    """A tool result's content as text: a string as it is; in a list, text parts as they are and
+    other parts (images, documents) by their type."""
     if not isinstance(content, list):
         return str(content or "")
     parts = []
     for part in content:
-        if isinstance(part, dict) and part.get("type") == "text":
+        if not isinstance(part, dict):
+            parts.append("[part]")
+        elif part.get("type") == "text":
             parts.append(str(part.get("text") or ""))
         else:
-            parts.append(f"[{part.get('type') or 'part'}]" if isinstance(part, dict) else "[part]")
+            parts.append(f"[{part.get('type') or 'part'}]")
     return "\n".join(parts)
 
 

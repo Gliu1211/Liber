@@ -36,6 +36,7 @@ from liber.config import Settings
 from liber.dashboard.routes import router as dashboard_router
 from liber.log import configure_logging
 from liber.model.anthropic import RecentRequests
+from liber.model.items import Item
 from liber.pipeline import Prepared, prepare
 from liber.plan.policy import plan_policy
 from liber.plan.suggest import suggest_policy
@@ -98,8 +99,8 @@ def create_app(
     # The latest request of each recent conversation, so the next one only hashes what's new (ADR 0007).
     app.state.recent_requests = RecentRequests()
     app.state.blobs = BlobStore(settings.blobs_dir)  # offloaded and summarized originals (§4, ADR 0021)
-    # (session, plan version) pairs whose originals are all stored: every request of a version
-    # carries the same originals, so they're written once, not read back on every request.
+    # (session, plan version) pairs whose originals are stored, or being stored: every request of a
+    # version replaces the same items, so they're written once, not on every request.
     app.state.originals_kept = set()
     app.state.plan_policy = plan_policy(settings)  # §6 break points
     # Order matters: the specific routes first, then the catch-all for everything else.
@@ -119,7 +120,7 @@ async def proxy_messages(request: Request) -> Response:
     # §3 steps 2-5. prepare() never raises; on any problem it hands back the client's own bytes.
     prepared = await prepare(app.state.store, body, app.state.recent_requests, app.state.plan_policy)
     record = start_record(request, body, prepared, settings.record_bodies)
-    if prepared.originals:
+    if prepared.plan_version:
         spawn_keep_originals(app, prepared)
     if app.state.worker is not None and prepared.session_id and prepared.parsed is not None:
         app.state.worker.submit(prepared.session_id, prepared.parsed)  # instant; never raises (§9)
@@ -304,23 +305,33 @@ async def _write(app: FastAPI, record: RequestRecord) -> None:
 
 def spawn_keep_originals(app: FastAPI, prepared: Prepared) -> None:
     """Store the originals of the items this request's plan replaces, in a background task (§4,
-    docs/decisions/0021), unless this plan version's are already stored."""
+    docs/decisions/0021), unless this plan version's are already stored or being stored.
+
+    Once per version is enough: a version renders only for a request that has every item its
+    operations name (apply_plan raises PlanNotApplicable otherwise), and item ids come from the
+    chain hashes, so every request of the version replaces the same items. The version is marked
+    before the task runs, so two concurrent first requests don't both write; a failure unmarks it.
+    """
     version = (prepared.session_id, prepared.plan_version)
     if version in app.state.originals_kept:
         return
-    task = asyncio.create_task(_keep_originals(app, prepared, version))
+    app.state.originals_kept.add(version)
+    originals = prepared.originals()
+    if not originals:  # e.g. a plan that only deletes: nothing to store
+        return
+    task = asyncio.create_task(_keep_originals(app, originals, version))
     app.state.pending_writes.add(task)
     task.add_done_callback(app.state.pending_writes.discard)
 
 
-async def _keep_originals(app: FastAPI, prepared: Prepared, version: tuple[str | None, int | None]) -> None:
+async def _keep_originals(app: FastAPI, originals: list[Item], version: tuple[str | None, int | None]) -> None:
     try:
-        stored = await keep_originals(app.state.store, app.state.blobs, prepared.originals)
+        stored = await keep_originals(app.state.store, app.state.blobs, originals)
     except Exception:
-        log.exception("keeping_originals_failed", session_id=prepared.session_id)
-        return
-    if stored == len(prepared.originals):  # one failed: try again on the version's next request
-        app.state.originals_kept.add(version)
+        log.exception("keeping_originals_failed", session_id=version[0])
+        stored = 0
+    if stored < len(originals):  # some weren't stored: try again on the version's next request
+        app.state.originals_kept.discard(version)
 
 
 async def wait_for_pending_writes(app: FastAPI) -> None:

@@ -17,6 +17,7 @@ a tool error the model can read and correct. The work itself is cache/recall.py.
 """
 
 import asyncio
+from importlib.metadata import version
 from typing import Any
 
 import mcp_types as types
@@ -62,22 +63,26 @@ def build_server(settings: Settings) -> Server[Any]:
         problem = argument_problem(arguments)
         if problem is not None:
             return result(Recalled(problem, is_error=True))
-        # The database is opened per call, and only if the proxy has made one: recall never creates
-        # it, and a database the proxy creates after this server started is still found.
-        store = Store(settings.db_path) if settings.db_path.exists() else None
+        store: Store | None = None
         try:
+            # The database is opened per call, and only if the proxy has made one: recall never
+            # creates it, and a database the proxy creates after this server started is still found.
+            if settings.db_path.exists():
+                store = Store(settings.db_path)
             recalled = await recall(
                 store, blobs, arguments["handle"], arguments.get("search"), arguments.get("page", 1), limits
             )
         except Exception as exc:  # e.g. a database from an older Liber: say so, don't crash the server
-            log.exception("recall_failed")  # to stderr; the handle and search aren't logged (they can quote content)
+            # To stderr, which the client may show. The arguments stay out of it (a search can quote
+            # the conversation), and so do SQL parameters (the Store hides them).
+            log.exception("recall_failed")
             recalled = Recalled(f"Recall failed ({type(exc).__name__}); Liber's log has the details.", True)
         finally:
             if store is not None:
                 await store.close()
         return result(recalled)
 
-    return Server("liber", version="0.1.0", on_list_tools=list_tools, on_call_tool=call_tool)
+    return Server("liber", version=version("liber"), on_list_tools=list_tools, on_call_tool=call_tool)
 
 
 def result(recalled: Recalled) -> types.CallToolResult:

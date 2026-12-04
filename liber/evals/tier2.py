@@ -412,8 +412,8 @@ def liber_sender(
 
     async def send(messages: list[dict[str, Any]]) -> ApiResult:
         prepared = await pipeline.prepare(store, pipeline.encode_request({**base, "messages": messages}), recent)
-        if blobs is not None and prepared.originals:
-            await keep_originals(store, blobs, prepared.originals)
+        if blobs is not None and prepared.originals():
+            await keep_originals(store, blobs, prepared.originals())
         outcome = prepared.outcome if not prepared.edit_skipped else f"{prepared.outcome}: {prepared.edit_skipped}"
         run.liber_outcomes.append(outcome)
         if prepared.outcome != "rendered":  # unedited, it would be condition A: don't send it
@@ -554,7 +554,10 @@ def recaller(store: Store, blobs: BlobStore) -> Recaller:
         problem = argument_problem(arguments)
         if problem is not None:
             return Recalled(problem, is_error=True)
-        return await recall(store, blobs, arguments["handle"], arguments.get("search"), arguments.get("page", 1))
+        try:
+            return await recall(store, blobs, arguments["handle"], arguments.get("search"), arguments.get("page", 1))
+        except Exception as exc:  # as liber mcp does: a tool error for the model, not a failed repeat
+            return Recalled(f"Recall failed ({type(exc).__name__}); Liber's log has the details.", is_error=True)
 
     return answer
 

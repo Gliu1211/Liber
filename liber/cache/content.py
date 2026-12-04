@@ -10,11 +10,13 @@ in cache/exchanges.py (docs/decisions/0013).
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import cast
 
 import structlog
 from sqlalchemy import Connection, Table, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
 from liber.cache.blobs import BlobStore
 from liber.model.items import Item
@@ -68,15 +70,23 @@ async def keep_originals(store: Store, blobs: BlobStore, items: list[Item]) -> i
         return stored
 
     stored = await asyncio.to_thread(write_all)
-    if stored:
-        now = datetime.now(UTC)
-        await store.run(lambda db: record_blobs(db.connection(), stored, now))
+    now = datetime.now(UTC)
+    # A batch per transaction: identify() on the request path needs the same write lock, and a
+    # summarized range can be thousands of items. Short transactions keep a request from waiting
+    # long for it (or, past the busy timeout, going out without Liber's edits: StoreBusy).
+    for start in range(0, len(stored), RECORD_BATCH):
+        batch = stored[start : start + RECORD_BATCH]
+        await store.run(partial(record_blobs, stored=batch, now=now))
     return len(stored)
 
 
-def record_blobs(db: Connection, stored: list[tuple[str, str]], now: datetime) -> None:
-    """Note each blob's path in the cache, unless it's already noted (no write per request)."""
+RECORD_BATCH = 200  # blobs noted per transaction
+
+
+def record_blobs(db: Session, stored: list[tuple[str, str]], now: datetime) -> None:
+    """Note each (content hash, blob path) in the cache, unless it's already noted."""
+    connection = db.connection()
     for content_hash, path in stored:
-        entry = lookup(db, content_hash)
+        entry = lookup(connection, content_hash)
         if entry is None or entry.blob_path != path:
-            record_blob(db, content_hash, path, now)
+            record_blob(connection, content_hash, path, now)

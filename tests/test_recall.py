@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from liber import app as app_module
 from liber import pipeline
 from liber.cache.blobs import BlobStore
 from liber.cache.content import keep_originals
@@ -70,7 +71,7 @@ async def applied(store: Store, blobs: BlobStore, request: dict[str, Any], *oper
     await versions.apply(store, first.session_id)
     again = await pipeline.prepare(store, body)
     assert again.outcome == "rendered", again.error
-    await keep_originals(store, blobs, again.originals)
+    await keep_originals(store, blobs, again.originals())
     return first.session_id
 
 
@@ -326,6 +327,44 @@ async def test_the_app_keeps_originals_of_the_applied_version(
     recalled = await recall(store, app.state.blobs, handle_of_range(parsed, 9))
     assert not recalled.is_error and "[message 9, assistant]" in recalled.text
     # Every request of a version carries the same originals: once stored, they aren't written again.
+    assert (first.session_id, 1) in app.state.originals_kept
+
+
+async def test_originals_are_kept_once_per_version_and_again_after_a_failure(
+    app: FastAPI, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = long_request()
+    parsed = parse(request)
+    body = pipeline.encode_request(request)
+    headers = {"content-type": "application/json"}
+    await client.post("/v1/messages", content=body, headers=headers)
+    [first] = await recorded(app)
+    assert first.session_id is not None
+    store: Store = app.state.store
+    await versions.create(store, first.session_id, (summarize_operation(parsed.items, 0, 9, 1, fixture_summaries(1)),))
+    await versions.apply(store, first.session_id)
+    calls: list[int] = []
+
+    async def failing(store: Store, blobs: BlobStore, items: list[Any]) -> int:
+        calls.append(len(items))
+        raise OSError("disk full")
+
+    async def counting(store: Store, blobs: BlobStore, items: list[Any]) -> int:
+        calls.append(len(items))
+        return await keep_originals(store, blobs, items)
+
+    monkeypatch.setattr(app_module, "keep_originals", failing)
+    await client.post("/v1/messages", content=body, headers=headers)
+    await recorded(app)
+    assert (first.session_id, 1) not in app.state.originals_kept  # failed: not marked
+
+    monkeypatch.setattr(app_module, "keep_originals", counting)
+    for _ in range(2):
+        await client.post("/v1/messages", content=body, headers=headers)
+        await recorded(app)
+
+    expected = len([i for i in parsed.items if i.msg_index <= 9 and i.kind is not Kind.THINKING])
+    assert calls == [expected, expected]  # the failure, its retry, and then nothing more
     assert (first.session_id, 1) in app.state.originals_kept
 
 
