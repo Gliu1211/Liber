@@ -46,8 +46,11 @@ def main(argv: list[str] | None = None) -> None:
     purging = commands.add_parser(
         "purge", help="delete Liber's stored data: everything, or one session (says what first; --yes deletes)"
     )
-    purging.add_argument("--session", metavar="ID", help="only this session (its id, or 8+ characters of it)")
+    target = purging.add_mutually_exclusive_group()
+    target.add_argument("--session", metavar="ID", help="only this session (its id, or 8+ characters of it)")
+    target.add_argument("--vacuum", action="store_true", help="only vacuum: finish a purge that couldn't")
     purging.add_argument("--yes", action="store_true", help="delete it (without this, only say what would go)")
+    purging.add_argument("--port", type=int, help="the port `liber serve` uses, if not LIBER_PORT (checked first)")
     args = parser.parse_args(argv)
 
     settings = Settings()
@@ -156,47 +159,53 @@ def run_plan_command(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def run_purge(args: argparse.Namespace, settings: Settings) -> int:
-    """`liber purge [--session ID] [--yes]` (docs/decisions/0023); returns the exit code."""
+    """`liber purge [--session ID | --vacuum] [--yes] [--port N]` (docs/decisions/0023); returns the exit code."""
     host = "127.0.0.1" if settings.host in ("0.0.0.0", "::", "") else settings.host
-    if purge.proxy_running(host, settings.port):
+    port = args.port or settings.port
+    if purge.proxy_running(host, port):
         print(
-            f"liber purge: something is answering on {host}:{settings.port}. Stop `liber serve` first: a "
+            f"liber purge: something is answering on {host}:{port}. Stop `liber serve` first: a "
             "running proxy keeps recent conversations in memory and would record a chat again."
         )
         return 1
-    if args.session is None:
+    if args.session is None and not args.vacuum:
         if not purge.stored_files(settings):
-            print(purge.describe_everything(settings))
+            print(f"Nothing to delete: no Liber data in {settings.data_dir}.")
             return 0
         if not args.yes:
-            print(f"Would delete {purge.describe_everything(settings)} Run again with --yes to delete it.")
+            print(f"Would delete {purge.describe_everything(settings)}. Run again with --yes to delete it.")
             return 0
-        print(purge.purge_everything(settings))
-        return 0
+        return report(purge.purge_everything(settings))
     if not settings.db_path.exists():
-        print(f"liber purge: no Liber database at {settings.db_path}, so no session {args.session}.")
+        print(f"liber purge: no Liber database at {settings.db_path}.")
         return 1
 
-    async def run() -> str:
+    async def run() -> purge.Outcome:
         store = Store(settings.db_path)
         try:
-            await store.create_tables()  # a database from an older version may lack later tables
-            if not args.yes:
+            if args.vacuum:
+                return await purge.vacuum_only(store)
+            if not args.yes:  # a dry run reads only: no migration of an older database
                 data = await purge.find_session_data(store, args.session)
-                return f"Would delete {data.describe()} Run again with --yes to delete it."
+                return purge.Outcome(f"Would delete {data.describe()} Run again with --yes to delete it.", True)
+            await store.create_tables()  # a database from an older version may lack later tables
             return await purge.purge_session(store, BlobStore(settings.blobs_dir), args.session)
         finally:
             await store.close()
 
     try:
-        print(asyncio.run(run()))
+        return report(asyncio.run(run()))
     except purge.PurgeError as exc:
         print(f"liber purge: {exc}")
         return 1
-    except Exception as exc:  # e.g. a damaged database
-        print(f"liber purge: failed ({type(exc).__name__}: {exc})")
+    except Exception as exc:  # e.g. a damaged database. Only the type: a database error can quote content.
+        print(f"liber purge: failed ({type(exc).__name__}); nothing more was deleted after it.")
         return 1
-    return 0
+
+
+def report(outcome: purge.Outcome) -> int:
+    print(outcome.message)
+    return 0 if outcome.complete else 1
 
 
 if __name__ == "__main__":

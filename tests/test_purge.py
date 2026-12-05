@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import shutil
 import socket
+import sqlite3
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +19,7 @@ from liber.cache.content import keep_originals
 from liber.config import Settings
 from liber.plan import commands
 from liber.session.store import (
+    ChainNode,
     ContentCacheRecord,
     ExchangeSummaryRecord,
     ExchangeTokensRecord,
@@ -132,9 +135,9 @@ async def test_a_session_purge_deletes_its_data_and_keeps_what_another_session_u
     without_secure_delete(store)
     await store.checkpoint()
 
-    message = await purge.purge_session(store, blobs, gone)
+    outcome = await purge.purge_session(store, blobs, gone)
 
-    assert message.startswith(f"Deleted session {gone}:")
+    assert outcome.complete and outcome.message.startswith(f"Deleted session {gone}:")
     for table in PER_SESSION_TABLES:
         column = "id" if table == "sessions" else "session_id"
         sql = f"SELECT count(*) FROM {table} WHERE {column} = ?"  # table names from the list above
@@ -217,7 +220,7 @@ def test_without_yes_purge_only_says_what_it_would_delete(
     assert out.startswith(f"Would delete session {session}:") and "Run again with --yes" in out
     assert run_cli() == 0
     out = capsys.readouterr().out
-    assert out.startswith("Would delete All of Liber's data") and "liber.db" in out and "blobs" in out
+    assert out.startswith("Would delete all of Liber's data") and "liber.db" in out and "blobs" in out
 
     assert settings.db_path.exists() and settings.blobs_dir.exists()
     assert b"MARKER" in stored_bytes(settings)  # nothing was deleted
@@ -270,3 +273,130 @@ def test_purge_refuses_while_the_proxy_is_running(
 def test_a_session_purge_without_a_database_says_so(settings: Settings, capsys: pytest.CaptureFixture[str]) -> None:
     assert run_cli("--session", "abcdef1234", "--yes") == 1
     assert "no Liber database" in capsys.readouterr().out
+
+
+# --- Edge cases (review of ADR 0023) ------------------------------------------------------------
+
+
+async def test_like_wildcards_in_a_prefix_match_nothing(settings: Settings, store: Store) -> None:
+    await a_session(store, BlobStore(settings.blobs_dir), "Set up the build", "M1")
+
+    for wildcards in ("%%%%%%%%", "________", "%_%_%_%_"):
+        with pytest.raises(purge.PurgeError, match="no session starts with"):
+            await purge.find_session_data(store, wildcards)
+
+
+async def test_every_branch_of_a_forked_session_is_purged(settings: Settings, store: Store) -> None:
+    blobs = BlobStore(settings.blobs_dir)
+    session = await a_session(store, blobs, "Set up the build", "M1")
+    fork = chat("Set up the build", "M1")
+    fork["messages"][2:] = [
+        {"role": "user", "content": "A different question" + FILLER},
+        {"role": "assistant", "content": "A different answer" + FILLER},
+        {"role": "user", "content": "And then?"},
+    ]
+    prepared = await pipeline.prepare(store, json.dumps(fork).encode())
+    assert prepared.session_id == session and prepared.parsed is not None  # the same session, a new branch
+    await summarize_now(store, session, prepared.parsed)
+    data = await purge.find_session_data(store, session)
+    assert len(data.exchange_keys) == 3  # 0-1 shared by both branches, 2-3 on each
+
+    assert (await purge.purge_session(store, blobs, session)).complete
+
+    for key in data.exchange_keys:
+        assert await rows(store, ExchangeSummaryRecord, exchange_key=key) == 0
+    assert await rows(store, ChainNode, session_id=session) == 0
+
+
+async def test_requests_tied_to_no_session_are_named_and_left_to_a_full_purge(settings: Settings, store: Store) -> None:
+    session = await a_session(store, BlobStore(settings.blobs_dir), "Set up the build", "M1")
+    await store.add_request(RequestRecord(created_at=datetime.now(UTC), method="POST", path="/v1/messages"))
+
+    data = await purge.find_session_data(store, session)
+    await purge.purge_session(store, BlobStore(settings.blobs_dir), session)
+
+    assert data.unattributed_requests == 1
+    assert "Not included: 1 request(s) Liber never tied to a session" in data.describe()
+    assert await store.run(lambda db: db.scalar(select(func.count()).select_from(RequestRecord))) == 1
+
+
+async def test_a_blob_that_cant_be_deleted_is_reported_and_the_vacuum_still_runs(
+    settings: Settings, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blobs = BlobStore(settings.blobs_dir)
+    gone = await a_session(store, blobs, "Set up the build", "MARKER-GONE")
+    own = (await purge.find_session_data(store, gone)).own_hashes
+    missing = sorted(own)[0]
+    blobs.path_for(missing).unlink()  # already gone: that's fine
+    unlink = Path.unlink
+
+    def refuse(path: Path, missing_ok: bool = False) -> None:
+        if path.name in own and path.name != missing:
+            raise PermissionError("in use")  # as on Windows, for a file another program has open
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    without_secure_delete(store)
+    await store.checkpoint()
+
+    outcome = await purge.purge_session(store, blobs, gone)
+
+    assert not outcome.complete
+    assert f"{len(own) - 1} blob file(s) couldn't be deleted" in outcome.message
+    assert "liber purge --vacuum" in outcome.message
+    assert b"MARKER-GONE" not in stored_bytes(settings)  # vacuumed all the same
+
+
+async def test_a_vacuum_held_back_by_another_connection_is_reported(settings: Settings, store: Store) -> None:
+    session = await a_session(store, BlobStore(settings.blobs_dir), "Set up the build", "M1")
+    other = sqlite3.connect(settings.db_path)
+    other.execute("BEGIN")
+    other.execute("SELECT count(*) FROM sessions").fetchone()  # a reader holding the log back
+
+    async def short_vacuum(busy_timeout_ms: int = 100) -> None:
+        await Store.vacuum(store, busy_timeout_ms=100)
+
+    store.vacuum = short_vacuum  # type: ignore[method-assign]
+    try:
+        held = await purge.purge_session(store, BlobStore(settings.blobs_dir), session)
+        still_held = await purge.vacuum_only(store)
+    finally:
+        other.rollback()
+        other.close()
+    finished = await purge.vacuum_only(store)
+
+    assert not held.complete and "couldn't be vacuumed (VacuumIncomplete)" in held.message
+    assert not still_held.complete
+    assert finished.complete
+
+
+def test_a_full_purge_that_cant_delete_a_file_says_so(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(settings)
+
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(shutil, "rmtree", refuse)
+
+    assert run_cli("--yes") == 1
+    out = capsys.readouterr().out
+    assert "Deleted only part of Liber's data" in out and "blobs (PermissionError)" in out
+    assert not settings.db_path.exists() and settings.blobs_dir.exists()
+
+
+def test_vacuum_from_the_command_line(settings: Settings, capsys: pytest.CaptureFixture[str]) -> None:
+    seed(settings)
+
+    assert run_cli("--vacuum") == 0
+    assert "Vacuumed the database" in capsys.readouterr().out
+
+
+def test_hashes_are_queried_in_batches() -> None:
+    values = {f"{n:064x}" for n in range(1201)}
+
+    sizes = [len(batch) for batch in purge.batches(values)]
+
+    assert sizes == [500, 500, 201]
+    assert [value for batch in purge.batches(values) for value in batch] == sorted(values)

@@ -51,6 +51,10 @@ T = TypeVar("T")
 SQLITE_BUSY_TIMEOUT_MS = 100
 
 
+class VacuumIncomplete(Exception):
+    """`Store.vacuum` couldn't empty the log: another connection was using the database."""
+
+
 class StoreBusy(Exception):
     """The database is busy; this request goes through without Liber rather than wait (§3 budget)."""
 
@@ -399,7 +403,7 @@ class Store:
 
         return await asyncio.to_thread(run_checkpoint)
 
-    async def vacuum(self) -> None:
+    async def vacuum(self, busy_timeout_ms: int = 5000) -> None:
         """Rebuild the database file without its free pages, then empty the write-ahead log.
 
         For `liber purge` (docs/decisions/0023): deleted rows stay in free pages and in the log
@@ -411,8 +415,13 @@ class Store:
             # VACUUM can't run inside a transaction: autocommit, so none is opened.
             with self.engine.connect() as connection:
                 connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+                # How long to wait for another connection (e.g. a `liber mcp` call) to finish.
+                connection.exec_driver_sql(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
                 connection.exec_driver_sql("VACUUM")
-                connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+                # It doesn't raise when another connection holds it back: it says so (busy).
+                busy, _, _ = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").one()
+            if busy:
+                raise VacuumIncomplete("another connection kept the write-ahead log from being emptied")
 
         await asyncio.to_thread(run_vacuum)
 

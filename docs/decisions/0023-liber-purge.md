@@ -48,21 +48,36 @@ write-ahead log until those are overwritten.
      `plan_versions` and `plans`;
    - **the worker's results for its exchanges** (`exchange_summaries`, `exchange_tokens`), even if
      another session has the same exchange. They are caches: that session's worker writes them
-     again. A plan already made from them is unaffected, since the text is fixed in the version.
+     again on its next request. Until then, `liber plan create` there says "not ready" for that
+     exchange. A plan already made from them is unaffected, since the text is fixed in the version.
    - **its originals:** the blobs and `content_cache` rows of its items' content hashes, except
      those another session's items still have. A blob can't be rewritten from a cache, so deleting
      a shared one would break that session's recall.
-   - These deletes run in one transaction. Then Liber vacuums the database and truncates the
-     write-ahead log, so the deleted text doesn't stay in free pages. Blob files are deleted after
-     the transaction commits.
-3. **Only while Liber is stopped.** If something answers on `LIBER_HOST:LIBER_PORT`, purge
-   refuses and says to stop `liber serve` first. A running proxy holds recent conversations in
-   memory and would record a chat again on its next request. Vacuuming also needs the database to
-   itself. `liber mcp` only reads, per call, so it doesn't count.
+   - These deletes run in one transaction, with SQLite's `secure_delete` on. Then the blob files
+     are deleted, each on its own, and the database is vacuumed and its write-ahead log truncated,
+     so the deleted text doesn't stay in free pages. The vacuum runs even if a blob file couldn't
+     be deleted.
+   - **Not included:** requests Liber never tied to a session, because it couldn't read or
+     identify them. They can hold conversation text, but nothing says whose. The dry run counts
+     them, and only `liber purge` (everything) removes them.
+   - **A partial purge says so.** Once the rows are committed the session can't be named again,
+     so anything left undone is reported, with exit code 1: a blob file another program has open
+     (Windows), or a vacuum another connection held back (SQLite reports that rather than
+     raising). `liber purge --vacuum` finishes the vacuum later.
+3. **Only while Liber is stopped.** If something answers on `LIBER_HOST:LIBER_PORT` (or
+   `--port`, for a proxy started with `liber serve --port`), purge refuses and says to stop
+   `liber serve` first. A running proxy holds recent conversations in memory and would record a
+   chat again on its next request.
+   - This is a courtesy check, not a lock. The write transaction (`BEGIN IMMEDIATE`) keeps other
+     writers out, and the vacuum reports if another connection held it back.
+   - `liber mcp` only reads, one call at a time. A call in progress makes the vacuum wait up to
+     5 seconds.
 4. **A dry run first.** Without `--yes`, purge says what it would delete (sessions, requests,
    items, plan versions, cached results and blobs, plus shared blobs it would keep) and deletes
-   nothing.
-5. **Not deleted:** anything outside the data directory, such as logs written by whatever runs
+   nothing. A dry run only reads: it doesn't upgrade an older database's tables.
+5. **Everything is deleted file by file.** Each file is tried even if one fails, and what's left is
+   named, with exit code 1.
+6. **Not deleted:** anything outside the data directory, such as logs written by whatever runs
    Liber, and Tier 2 history, which is eval data, not conversations. Like any deleted file, the
    bytes may also remain on the disk itself until the filesystem reuses the space. The README says
    so.

@@ -297,6 +297,10 @@ are recorded in [docs/decisions/](docs/decisions/).
   - One session's purge deletes its requests, items, plan versions, summaries and token counts,
     and its originals, except those another session also has (that session's recall needs
     them). It then vacuums the database so the deleted text doesn't stay in free pages.
+  - Requests Liber never tied to a session (it couldn't read or identify them) aren't part of
+    any session: the dry run counts them, and only a full `liber purge` removes them.
+  - If a file can't be deleted (on Windows, one another program has open), purge says what's
+    left and exits with 1. `liber purge --vacuum` finishes a vacuum that was held back.
   - Like any deleted file, the bytes may stay on the disk itself until the filesystem reuses the
     space. A chat that is still in use is recorded again, as a new session, on its next request.
 - Content you choose to edit is kept locally even with body recording off: the originals of

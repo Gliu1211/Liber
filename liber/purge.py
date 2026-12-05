@@ -2,6 +2,7 @@
 
     liber purge                     everything: the database files and the blobs directory
     liber purge --session ID        one session (full id, or a unique prefix of 8+ characters)
+    liber purge --vacuum            only vacuum: finish a session's purge whose vacuum couldn't run
 
 Without `--yes`, both only say what they would delete.
 
@@ -18,6 +19,7 @@ Purge refuses while something answers on Liber's address: a running proxy keeps 
 conversations in memory and would record a chat again, and vacuuming needs the database to itself.
 """
 
+import contextlib
 import shutil
 import socket
 from collections.abc import Iterator
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from liber.cache import exchanges
@@ -43,6 +46,7 @@ from liber.session.store import (
     RequestRecord,
     SessionRecord,
     Store,
+    VacuumIncomplete,
 )
 
 DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")  # liber.db and SQLite's files beside it
@@ -55,13 +59,25 @@ class PurgeError(Exception):
 
 
 def batches(values: set[str] | frozenset[str]) -> Iterator[list[str]]:
+    """`values` in sorted lists of at most BATCH, one per IN (...) query."""
     ordered = sorted(values)
     for start in range(0, len(ordered), BATCH):
         yield ordered[start : start + BATCH]
 
 
+@dataclass(frozen=True)
+class Outcome:
+    message: str
+    complete: bool  # False: something couldn't be deleted (the message says what); exit code 1
+
+
 def proxy_running(host: str, port: int) -> bool:
-    """Does something answer on Liber's address? Then purge waits for it to be stopped."""
+    """Does something answer on Liber's address? Then purge waits for it to be stopped.
+
+    A courtesy check, not a lock: a proxy on another address isn't seen. What keeps a concurrent
+    writer out is the write transaction itself (BEGIN IMMEDIATE), and the vacuum, which checks it
+    had the database to itself (Store.vacuum).
+    """
     try:
         with socket.create_connection((host, port), timeout=0.5):
             return True
@@ -79,29 +95,46 @@ def stored_files(settings: Settings) -> list[Path]:
 
 
 def describe_everything(settings: Settings) -> str:
+    """ "all of Liber's data in DIR: NAMES (SIZE)", for the dry run."""
     files = stored_files(settings)
-    if not files:
-        return f"Nothing to delete: no Liber data in {settings.data_dir}."
     size = sum(file_size(path) for path in files)
     names = ", ".join(path.name for path in files)
-    return f"All of Liber's data in {settings.data_dir}: {names} ({size:,} bytes)."
+    return f"all of Liber's data in {settings.data_dir}: {names} ({size:,} bytes)"
 
 
-def purge_everything(settings: Settings) -> str:
-    """Delete the database files and the blobs directory; other files there are left alone."""
-    files = stored_files(settings)
-    for path in files:
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
-    return f"Deleted all of Liber's data in {settings.data_dir} ({len(files)} file(s) or folder(s))."
+def purge_everything(settings: Settings) -> Outcome:
+    """Delete the database files and the blobs directory; other files there are left alone.
+
+    The database first, then its log and shared-memory files (in DATABASE_SUFFIXES' order; with
+    the proxy stopped nothing reopens them meanwhile), then the blobs. Each is tried even if one
+    fails (on Windows, a file another program has open can't be deleted), and what's left is named.
+    """
+    left = []
+    for path in stored_files(settings):
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        except OSError as exc:
+            left.append(f"{path.name} ({type(exc).__name__})")
+    if left:
+        return Outcome(
+            f"Deleted only part of Liber's data in {settings.data_dir}: couldn't delete {', '.join(left)}. "
+            "Close any program using them (such as `liber mcp`) and run it again.",
+            complete=False,
+        )
+    return Outcome(f"Deleted all of Liber's data in {settings.data_dir}.", complete=True)
 
 
 def file_size(path: Path) -> int:
-    if path.is_dir():
-        return sum(child.stat().st_size for child in path.rglob("*") if child.is_file())
-    return path.stat().st_size
+    """Bytes in a file, or in a directory's files; a file that vanishes meanwhile counts as 0."""
+    try:
+        if path.is_dir():
+            return sum(child.stat().st_size for child in path.rglob("*") if child.is_file())
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 # --- One session --------------------------------------------------------------------------------
@@ -118,14 +151,21 @@ class SessionData:
     exchange_keys: frozenset[str]  # its exchanges: their summaries and token counts go
     own_hashes: frozenset[str]  # content only this session has: its blobs go
     shared_hashes: frozenset[str]  # content another session has too: its blobs stay
+    unattributed_requests: int  # requests tied to no session at all: only a full purge removes them
 
     def describe(self) -> str:
-        return (
+        text = (
             f"session {self.session_id}: {self.requests} request(s), {self.items} item(s), "
             f"{self.plan_versions} plan version(s), the worker's results for {len(self.exchange_keys)} "
-            f"exchange(s), and the originals of {len(self.own_hashes)} item(s) only it has "
-            f"(the originals of {len(self.shared_hashes)} that another session also has are kept)."
+            f"exchange(s), and {len(self.own_hashes)} original(s) only it has "
+            f"({len(self.shared_hashes)} that another session also has are kept)."
         )
+        if self.unattributed_requests:
+            text += (
+                f" Not included: {self.unattributed_requests} request(s) Liber never tied to a session (it couldn't "
+                "read or identify them); only `liber purge` without --session removes those."
+            )
+        return text
 
 
 def find_session(db: Session, given: str) -> str:
@@ -172,6 +212,9 @@ def session_data(db: Session, session_id: str) -> SessionData:
         exchange_keys=frozenset(exchange_keys(db, session_id, items)),
         own_hashes=frozenset(hashes - shared),
         shared_hashes=frozenset(shared),
+        unattributed_requests=int(
+            db.scalar(select(func.count()).select_from(RequestRecord).where(RequestRecord.session_id.is_(None))) or 0
+        ),
     )
 
 
@@ -224,23 +267,71 @@ async def find_session_data(store: Store, given: str) -> SessionData:
     return await store.run(work)
 
 
-async def purge_session(store: Store, blobs: BlobStore, given: str) -> str:
-    """Delete one session; returns what was deleted. One write transaction, then the blobs, then a vacuum."""
+async def purge_session(store: Store, blobs: BlobStore, given: str) -> Outcome:
+    """Delete one session: one write transaction, then its blob files, then a vacuum.
+
+    The vacuum runs whatever happened to the blob files, since it's what removes the deleted
+    text from the database file. Once the rows are committed the session can't be named again,
+    so anything left undone is reported here, with how to finish it.
+    """
 
     def work(db: Session) -> SessionData:
+        # Deleted rows' bytes are overwritten with zeros where SQLite allows; the vacuum below
+        # does the rest. (Many builds zero them by default; not all.)
+        db.connection().exec_driver_sql("PRAGMA secure_delete = ON")
         # Worked out again inside the write lock, so it's exactly what's deleted.
         data = session_data(db, find_session(db, given))
         delete_session_rows(db, data)
         return data
 
     data = await store.run(work, immediate=True)
-    removed = 0
-    for content_hash in sorted(data.own_hashes):
+    failed = remove_blobs(blobs, data.own_hashes)
+    problems = []
+    if failed:
+        named = ", ".join(failed[:3]) + (", ..." if len(failed) > 3 else "")
+        problems.append(f"{len(failed)} blob file(s) couldn't be deleted ({named})")
+    try:
+        await store.vacuum()
+    except (VacuumIncomplete, SQLAlchemyError) as exc:
+        problems.append(f"the database couldn't be vacuumed ({type(exc).__name__}), so the deleted text may stay in it")
+    if problems:
+        return Outcome(
+            f"Deleted the rows of {data.describe()} But {'; and '.join(problems)}. Close any program using Liber's "
+            "files (such as `liber mcp`), then run `liber purge --vacuum` to finish.",
+            complete=False,
+        )
+    return Outcome(f"Deleted {data.describe()}", complete=True)
+
+
+def remove_blobs(blobs: BlobStore, hashes: frozenset[str]) -> list[str]:
+    """Delete these blob files (a missing one is fine); returns the short names of those that failed.
+
+    Each is tried on its own, and a hash directory left empty goes too: its name is a prefix of
+    the content's hash.
+    """
+    failed = []
+    for content_hash in sorted(hashes):
         if not HASH.fullmatch(content_hash):
             continue  # not a blob name (an old or odd row): nothing on disk to delete
         path = blobs.path_for(content_hash)
-        if path.exists():
-            path.unlink()
-            removed += 1
-    await store.vacuum()
-    return f"Deleted {data.describe()} Blob files removed: {removed}."
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            failed.append(content_hash[:12])
+            continue
+        with contextlib.suppress(OSError):  # not empty, or already gone: either is fine
+            path.parent.rmdir()
+    return failed
+
+
+async def vacuum_only(store: Store) -> Outcome:
+    """`liber purge --vacuum`: finish a purge whose vacuum couldn't run."""
+    try:
+        await store.vacuum()
+    except (VacuumIncomplete, SQLAlchemyError) as exc:
+        return Outcome(
+            f"The database couldn't be vacuumed ({type(exc).__name__}). Close any program using it "
+            "(such as `liber mcp`) and run it again.",
+            complete=False,
+        )
+    return Outcome("Vacuumed the database: deleted rows no longer stay in it.", complete=True)

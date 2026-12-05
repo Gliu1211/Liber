@@ -651,8 +651,22 @@ Template:
   - the deleted text not in the database files afterwards. The test turns SQLite's `secure_delete` off, since this build zeroes deleted rows by default and many don't. It was checked to fail without the vacuum;
   - prefixes: unique, too short, unknown, ambiguous;
   - the CLI: a dry run, everything (other files kept, then "Nothing to delete"), one session by prefix, refusing while a port is open, no database.
+- Review: independent reviewer run. No hard-rule violations. Fixed:
+  - Must-fix:
+    - a blob that couldn't be deleted (e.g. open on Windows) stopped the purge before the vacuum. Each blob is now tried on its own, the vacuum runs regardless, and what's left is reported with exit 1;
+    - `Store.vacuum` ignored `wal_checkpoint(TRUNCATE)`'s busy result. It now raises `VacuumIncomplete`, reported with exit 1, and `liber purge --vacuum` finishes it later;
+    - a full purge had no error handling. It now goes file by file and names what's left;
+    - requests tied to no session were silently left. The dry run now counts them, and the ADR and README say only a full purge removes them.
+  - Should-fix:
+    - a dry run no longer upgrades an older database's tables;
+    - errors print only their type, since a database error can quote content;
+    - `--port` for a proxy started on another port; the ADR says the port check is a courtesy, not a lock;
+    - `secure_delete` on for the delete transaction;
+    - empty blob directories pruned;
+    - wording ("original(s)", "all of Liber's data");
+    - tests: LIKE wildcards in a prefix, a forked session's branches, unattributed requests, a blob that can't be deleted (vacuum still runs), a vacuum held back by a reader, a partial full purge, `--vacuum`, batching past 500.
 - make check: pass
 - Open issues / proposed follow-ups (owner to decide):
   - A dashboard "Delete session" button: the dashboard runs inside the proxy, which a purge needs stopped. It would need a different design, e.g. the proxy dropping the session from memory itself.
-  - Requests that were never tied to a session (an undecodable body, a database too busy) are only removed by a full purge.
+  - Blobs orphaned by an interrupted write or purge are only removed by a full purge.
 - Next step: owner decides ADR 0023.
