@@ -40,7 +40,7 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 ### D3 — Offload = pointer note + undo; recall through an MCP tool · Decided
 - **Options:** (a) pointer + undo, (b) proxy re-inserts offloaded items via search before forwarding, (c) inject a `recall(id)` tool and run the tool loop inside the proxy.
 - **Chosen:** (a) for v1. (c) as planned would require the proxy to intercept the model's tool call (the client doesn't know the tool exists), execute it, send a follow-up request, and stitch the streams.
-- **Recall ([ADR 0021](docs/decisions/0021-recall-through-mcp.md), accepted, not built yet) replaces (c):** a read-only `liber_recall` tool served by `liber mcp` over stdio (MCP). The client runs the tool loop itself, and the result arrives as a `tool_result` at the end of the conversation, so nothing earlier changes (no cache rebuild, no thinking dropped). Offloaded items are recalled by the content-hash prefix in their pointer note, and summarized ranges by a chain-hash handle on the frozen block. Clients without MCP keep (a). It needs [ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md) (deferred tools out of h_0) first.
+- **Recall ([ADR 0021](docs/decisions/0021-recall-through-mcp.md), built) replaces (c):** a read-only `liber_recall` tool served by `liber mcp` over stdio (MCP; `claude mcp add liber -- liber mcp`). The client runs the tool loop itself, and the result arrives as a `tool_result` at the end of the conversation, so nothing earlier changes (no cache rebuild, no thinking dropped). Offloaded items are recalled by the content-hash prefix in their pointer note, and summarized ranges by a chain-hash handle on the frozen block (`recall="…"`); the originals of both are kept as blobs once a version that replaces them is in use. Whether notes and frozen blocks name the tool is fixed per operation when it's created (`LIBER_RECALL_HINTS`, default off), so applied versions keep their bytes (ADR 0004 A2). Clients without MCP keep (a). It relies on [ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md) (deferred tools out of h_0).
 
 ### D4 — Stack: Python + FastAPI · Decided
 - Owner's strongest language; streaming code must be explainable line by line in interviews.
@@ -62,7 +62,7 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 - Analogy: minor/major GC, or LSM-tree compaction.
 
 ### D7 — Session identification: message hash chain · Provisional
-- Each client message is canonicalized (stable JSON, `cache_control` markers stripped) and hashed into a chain: `h_i = H(h_{i-1} || canonical(msg_i))`, with `h_0 = H(system || tools)`. h_0 leaves out Claude Code's `x-anthropic-billing-header:` line (client version and entry point), so a client update doesn't start a new session ([ADR 0018](docs/decisions/0018-client-header-and-side-requests.md)).
+- Each client message is canonicalized (stable JSON, `cache_control` markers stripped) and hashed into a chain: `h_i = H(h_{i-1} || canonical(msg_i))`, with `h_0 = H(system || tools)`. h_0 leaves out two things the client changes mid-conversation: Claude Code's `x-anthropic-billing-header:` line (client version and entry point), so a client update doesn't start a new session ([ADR 0018](docs/decisions/0018-client-header-and-side-requests.md)); and tools sent with `defer_loading: true`, which Claude Code adds to `tools` when the model loads one, e.g. an MCP tool through ToolSearch ([ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md)).
 - On each request, find the stored chain with the **longest matching prefix**. That identifies the conversation and how many messages are already known; the rest are new.
 - Conversations form a tree: a divergence creates a branch, not a corruption. (Same idea as git commit hashes.) A branch whose last message was replaced by a later sibling (e.g. Claude Code's recap side request) is listed as a side request, not a fork (ADR 0018).
 - If the client rewrites its own history (e.g. the client's auto-compaction), the match will be short or zero → treat as a new branch/session. Recommend users turn off client-side auto-compaction while using Liber.
@@ -222,7 +222,7 @@ A background asyncio task (same process in v1) that processes new items:
 - Bind to `127.0.0.1` only by default.
 - Never store or log credential headers.
 - Context often contains code and secrets: everything stays local; nothing is sent anywhere except the upstream provider the client already uses (and the summarizer model the user configures).
-- Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and offloaded blobs are always stored, because compaction needs them (owner, 2026-11-06, ADR 0013). A `liber purge` command deletes all stored data, all of these included.
+- Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and the blobs of offloaded and summarized originals are always stored, because compaction and recall need them (owner, 2026-11-06, ADR 0013; ADR 0021). A `liber purge` command deletes all stored data, all of these included.
 - Independently of recording, the running proxy keeps the latest decoded request of up to 8 recent conversations in memory (ADR 0007); nothing of it is written to disk.
 
 ---
@@ -258,7 +258,7 @@ Results are written to `evals/results/latest.json` and compared to the committed
   | C. Liber + `carry_forward_reasoning` | the carry-forward notes |
   | D. Client's own auto-compaction | the status quo |
 
-  A vs B = cost of dropping thinking; C vs B = how much carry-forward recovers; B/C vs D = whether Liber beats the status quo. B and C use identical summaries apart from the notes. Each condition runs several times (outputs vary); report mean and spread. Fixtures include reasoning-dependent tasks (e.g. a debugging session where a dead end was ruled out only in the thinking).
+  A vs B = cost of dropping thinking; C vs B = how much carry-forward recovers; B/C vs D = whether Liber beats the status quo. B and C use identical summaries apart from the notes. Each condition runs several times (outputs vary); report mean and spread. Fixtures include reasoning-dependent tasks (e.g. a debugging session where a dead end was ruled out only in the thinking). Two more conditions run on the tasks that define them: E, B with chosen items kept ([ADR 0016](docs/decisions/0016-keep-items-through-a-summary.md)), and F, B plus recall through `liber_recall` ([ADR 0021](docs/decisions/0021-recall-through-mcp.md); F vs B = what recall recovers).
 - **Per condition:** task success, input and output tokens, thinking dropped (from `input_transformations`), and cost.
 - **Binding checks:** Tier 2 sends `prefix_mismatch_behavior: "error"`, so an unintended binding break shows up as a 400 naming the failing block.
 - **Summary faithfulness:** "needle" facts planted early in a session must stay answerable after compaction; an LLM judge scores each summary for omissions and errors.
@@ -298,6 +298,8 @@ liber/
   cache/
     content.py        content-addressed cache
     blobs.py          on-disk blob store
+    recall.py         liber_recall: handles, transcripts, search, pages (D3, ADR 0021)
+  mcp_server.py       `liber mcp`: the stdio MCP server for recall
   worker/
     tokens.py  summarize.py  topics.py
   dashboard/          Jinja templates + HTMX routes
@@ -320,7 +322,7 @@ Makefile              setup, check, fmt, eval targets
 ## 14. Roadmap
 
 - **v1 (complete, owner, 2026-11-11):** passthrough proxy → context model + validator → Tier 1 eval gate → plans + frozen blocks → worker → dashboard → Tier 2 quality evals. Every step after the gate exists must pass it.
-- **v2:** recall through MCP (D3, [ADR 0021](docs/decisions/0021-recall-through-mcp.md); accepted, after [ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md)), OpenAI adapter (D2), embedding-based topic map, smarter auto-rules.
+- **v2:** recall through MCP (D3, [ADR 0021](docs/decisions/0021-recall-through-mcp.md) step 1 built, with [ADR 0022](docs/decisions/0022-deferred-tools-out-of-h0.md)), OpenAI adapter (D2), embedding-based topic map, smarter auto-rules.
 
 ## 15. Engineering practices and agent harness
 

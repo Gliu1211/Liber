@@ -208,6 +208,7 @@ async def change_plan(request: Request, session_id: str) -> Response:
                 message_number(form.get("through", [""])[0]),
                 summary_model=settings.summary_model,
                 carry_forward_reasoning=settings.carry_forward_reasoning,
+                recall_hints=settings.recall_hints,
             )
         elif action in ("offload", "delete"):
             if not selected:
@@ -222,6 +223,7 @@ async def change_plan(request: Request, session_id: str) -> Response:
                 note,
                 summary_model=settings.summary_model,
                 carry_forward_reasoning=settings.carry_forward_reasoning,
+                recall_hints=settings.recall_hints,
             )
         else:
             raise PlanError("choose offload, summarize or delete")

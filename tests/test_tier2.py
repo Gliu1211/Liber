@@ -13,6 +13,7 @@ the model. It behaves like the Messages API where the plumbing can go wrong:
 
 import hashlib
 import json
+import re
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,9 +22,12 @@ from typing import Any
 import httpx
 import pytest
 
+from liber.cache.blobs import BlobStore
+from liber.cache.recall import Recalled
 from liber.evals import tier2, tier2_api, tier2_report
 from liber.evals.tier2 import ConditionRun, Settings
 from liber.evals.tier2_api import ApiResult, HttpMessagesApi, Usage
+from liber.session.store import Store
 from tests.helpers import FakeModel
 
 REASONING = "the database is ruled out: pool 6/50, p99 4 ms"
@@ -97,7 +101,11 @@ class FakeApi:
         text = f"Considered it: {REASONING}." if thinking.get("display") == "summarized" else ""
         content: list[dict[str, Any]] = [{"type": "thinking", "thinking": text, "signature": bound_to(messages)}]
         last = messages[-1]["content"]
-        if not isinstance(last, str):  # tool results came back
+        recalled = not isinstance(last, str) and "liber:recalled" in json.dumps(last)
+        if recalled:
+            # Condition F: recall answered; answer the question with what it brought back (in `seen`).
+            last = next(m["content"] for m in reversed(messages) if isinstance(m["content"], str))
+        elif not isinstance(last, str):  # tool results came back
             asked = next(m["content"] for m in reversed(messages) if isinstance(m["content"], str))
             wrote = "Wrote " in json.dumps(last)
             if "save" in asked.lower() and not wrote:  # code_reconstruction_reread: save after reading
@@ -107,6 +115,13 @@ class FakeApi:
                 return message([*content, {"type": "text", "text": answer}], "end_turn", seen)
             content.append({"type": "text", "text": "Expired payments certificate." + " Details follow." * 40})
             return message(content, "end_turn", seen)
+        handle = re.search(r'recall=\\"([0-9a-f]{16})', seen)  # a frozen block's, JSON-escaped in `seen`
+        offered = any(t["name"] == "liber_recall" for t in request.get("tools", []))
+        if offered and handle and not recalled and "liber_recall is fine" in last:  # F's probe: look it up first
+            search = {"search": "stale_while_revalidate_s"} if "stale_while_revalidate_s" in last else {}
+            call = {"handle": handle.group(1), **search}
+            recall = {"type": "tool_use", "id": f"toolu_{len(messages)}", "name": "liber_recall", "input": call}
+            return message([*content, recall], "tool_use", seen)
         tool = next((t["name"] for t in request.get("tools", []) if f"Call {t['name']}" in last), None)
         if tool is not None:
             arguments = {"path": "etl/parser.py"} if tool == "read_file" else {}
@@ -826,9 +841,10 @@ async def test_e_keeps_the_chosen_tool_result_and_recovers_what_every_summary_lo
     runs = await tier2.run_eval(FakeApi(), worker_model(), [task], Settings(SETTINGS.model, "j", repeats=1), quiet)
 
     by = {r.condition: r for r in runs}
-    assert set(by) == {"A", "B", "C", "D", "E"}
-    # Only A (everything) and E (the config kept as it was) can still read the undiscussed value.
-    assert {c: by[c].success for c in by} == {"A": True, "B": False, "C": False, "D": False, "E": True}
+    assert set(by) == {"A", "B", "C", "D", "E", "F"}
+    # Only A (everything), E (the config kept as it was) and F (recall) can still read the undiscussed value.
+    expected = {"A": True, "B": False, "C": False, "D": False, "E": True, "F": True}
+    assert {c: by[c].success for c in by} == expected
     assert all(r.errors == [] and r.binding_errors == [] for r in runs)
     e = by["E"]
     [block] = e.frozen_blocks
@@ -922,7 +938,7 @@ async def test_big_config_task_plumbing_e_is_accepted_and_keeps_the_obscure_valu
     runs = await tier2.run_eval(FakeApi(), worker_model(), [task], Settings(SETTINGS.model, "j", repeats=1), quiet)
 
     by = {r.condition: r for r in runs}
-    assert {c: by[c].success for c in by} == {"A": True, "B": False, "C": False, "D": False, "E": True}
+    assert {c: by[c].success for c in by} == {"A": True, "B": False, "C": False, "D": False, "E": True, "F": True}
     e = by["E"]
     assert e.errors == [] and e.liber_outcomes == ["rendered", "rendered"]
     assert "stale_while_revalidate_s = 35" in e.frozen_blocks[0]  # the config kept...
@@ -937,7 +953,7 @@ async def test_e_on_code_reconstruction_keeps_the_assistants_code_reply() -> Non
     runs = await tier2.run_eval(FakeApi(), worker_model(), [task], Settings(SETTINGS.model, "j", repeats=1), quiet)
 
     by = {r.condition: r for r in runs}
-    assert {c: by[c].success for c in by} == {"A": True, "B": False, "C": False, "D": False, "E": True}
+    assert {c: by[c].success for c in by} == {"A": True, "B": False, "C": False, "D": False, "E": True, "F": True}
     [block] = by["E"].frozen_blocks
     assert "[assistant text, message" in block and FINAL_CODE in block
     assert "# first edit" not in block  # only the chosen turn's reply, not the earlier version
@@ -1139,3 +1155,122 @@ async def test_with_kept_code_b_recovers_the_conversation_only_code() -> None:
     assert by["B"].success is True and by["C"].success is True and by["E"].success is True
     assert FINAL_CODE in by["B"].frozen_blocks[0]
     assert "Code kept as is" in by["B"].frozen_blocks[0]
+
+
+# --- Condition F: B + recall (docs/decisions/0021) ----------------------------------------------------
+
+
+async def test_f_recalls_the_obscure_setting_that_every_summary_lost() -> None:
+    task = task_named("obscure_setting_in_big_config")
+    api = FakeApi()
+
+    runs = await tier2.run_eval(api, worker_model(), [task], Settings(SETTINGS.model, "j", repeats=1), quiet)
+
+    by = {r.condition: r for r in runs}
+    f = by["F"]
+    assert (by["B"].success, f.success) == (False, True)
+    assert f.errors == [] and f.binding_errors == []
+    assert f.asked["probe"] == task.recall_probe_question and "liber_recall is fine" in f.asked["probe"]
+    [block] = f.frozen_blocks
+    assert 'recall="' in block and "liber_recall(" in block  # F's plan was made with recall hints
+    assert "stale_while_revalidate_s = 35" not in block  # the value came back by recall, not the summary
+    assert f.recall_calls == 1 and f.recall_tokens > 0
+    assert f.refused_tool_calls == [] and f.liber_outcomes == ["rendered", "rendered", "rendered"]
+    # Every F request offered the tool, from the first one on, so the session never changed (h_0).
+    f_requests = [r for r, _ in api.requests if any(t["name"] == "liber_recall" for t in r.get("tools", []))]
+    assert len(f_requests) == 3  # the probe, its recall round, the needle
+    # The recalled lines are a tool result at the end: everything before it is what B would send.
+    recalled = f_requests[1]["messages"][-1]["content"][0]
+    assert recalled["type"] == "tool_result" and "<liber:recalled" in recalled["content"]
+    assert "stale_while_revalidate_s = 35" in recalled["content"]
+    # Recall costs tokens: F sends more than B (the result stays in context), still less than A.
+    assert by["B"].usage.input_tokens < f.usage.input_tokens < by["A"].usage.input_tokens
+
+
+async def test_f_recalls_the_code_from_the_summarized_range() -> None:
+    task = task_named("code_reconstruction")
+
+    runs = await tier2.run_eval(FakeApi(), worker_model(), [task], Settings(SETTINGS.model, "j", repeats=1), quiet)
+
+    f = next(r for r in runs if r.condition == "F")
+    assert f.success is True and f.recall_calls == 1 and f.errors == []
+    assert FINAL_CODE not in f.frozen_blocks[0]
+
+
+async def test_tasks_without_a_recall_question_dont_run_f(dead_end: tier2.Task) -> None:
+    runs = await tier2.run_eval(FakeApi(), worker_model(), [dead_end], Settings(SETTINGS.model, "j", repeats=1), quiet)
+    text = tier2_report.report([asdict(r) for r in runs], {"date": "d", "repeats": 1})
+
+    assert "F" not in {r.condition for r in runs}
+    assert "| F: Liber + recall | n/a [0/0]" in text
+
+
+async def test_recall_is_served_even_when_the_task_refuses_its_own_tools() -> None:
+    task = task_named("obscure_setting_in_big_config")
+    calls = [
+        {"type": "tool_use", "id": "t1", "name": "read_config", "input": {}},
+        {"type": "tool_use", "id": "t2", "name": "liber_recall", "input": {"handle": "nope"}},
+    ]
+    sent: list[list[dict[str, Any]]] = []
+
+    async def send(messages: list[dict[str, Any]]) -> ApiResult:
+        sent.append(json.loads(json.dumps(messages)))
+        if len(sent) == 1:
+            return ApiResult(200, {"content": calls, "stop_reason": "tool_use"})
+        return ApiResult(200, {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"})
+
+    async def recall(arguments: dict[str, Any]) -> Recalled:
+        return Recalled(f"recalled {arguments['handle']}", is_error=True)
+
+    run = ConditionRun(task.name, "F", 1)
+    await tier2.turn(send, [], "q", task, run, tools=False, recall=recall)
+
+    refused, recalled = sent[1][-1]["content"]
+    assert refused["content"] == tier2.TOOLS_UNAVAILABLE and refused["is_error"] is True
+    assert recalled == {"type": "tool_result", "tool_use_id": "t2", "content": "recalled nope", "is_error": True}
+    assert run.refused_tool_calls == ["read_config"] and run.recall_calls == 1
+
+
+async def test_a_recall_that_fails_is_a_tool_error_not_a_failed_repeat(tmp_path: Path) -> None:
+    # A database without Liber's tables: looking up a summary's handle raises inside recall().
+    store = Store(tmp_path / "empty.db")
+    try:
+        answer = tier2.recaller(store, BlobStore(tmp_path / "blobs"))
+        recalled = await answer({"handle": "0123456789abcdef"})
+    finally:
+        await store.close()
+
+    assert recalled.is_error and recalled.text.startswith("Recall failed (OperationalError)")
+
+
+async def test_rejudge_grades_f_against_the_question_f_was_asked() -> None:
+    task = task_named("obscure_setting_in_big_config")
+    saved = saved_run("F", "35", f"{SMALL_NEEDLE}, Lena Brandt")
+    saved["task"] = task.name
+    saved["asked"] = {"probe": task.recall_probe_question, "needle": task.needle_question}
+
+    [graded] = await tier2.rejudge(FakeApi(), {task.name: task}, "j", [saved])
+
+    assert graded["rejudged"] is True and graded["success"] is True
+    assert "rejudge" not in graded["judge_reasons"]
+
+
+def test_the_report_has_the_recall_comparisons_and_counts() -> None:
+    runs = [run("t", c, 1, ok, tokens) for c, ok, tokens in (("A", True, 1000), ("B", False, 400), ("F", True, 600))]
+    runs[-1]["recall_calls"], runs[-1]["recall_tokens"] = 2, 180
+
+    comparisons = {c.name: c for c in tier2_report.compare(tier2_report.summarize(runs)["t"])}
+    text = tier2_report.report(runs, {"date": "d", "repeats": 1})
+
+    assert comparisons["F vs B"].success_delta == 1.0 and comparisons["F vs B"].input_change == pytest.approx(0.5)
+    assert comparisons["A vs F"].success_delta == 0.0
+    assert "## Recalls (condition F)" in text and "- t F #1: 2 recall(s), about 180 tokens" in text
+
+
+def test_a_recall_question_must_allow_recall(tmp_path: Path) -> None:
+    task = json.loads((TASKS / "code_reconstruction.json").read_text())
+    task["recall_probe_question"] = "Answer from memory without calling any tools: write out parse()."
+    (tmp_path / "t.json").write_text(json.dumps(task))
+
+    with pytest.raises(ValueError, match="liber_recall"):
+        tier2.load_tasks(tmp_path)

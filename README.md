@@ -149,6 +149,37 @@ thinking blocks from before the plan took effect are left out, and the request c
 in a request, if anything, is recorded in `requests.input_transformations`. Offloaded originals
 are kept in `~/.liber/blobs/`.
 
+### Letting the model recall what Liber took out
+
+Offloading and summarizing take content out of the model's context. With Liber's MCP server added
+to Claude Code, the model can fetch it back when it turns out to be needed
+([ADR 0021](docs/decisions/0021-recall-through-mcp.md)):
+
+```bash
+claude mcp add liber -- liber mcp
+```
+
+`liber mcp` serves one read-only tool, `liber_recall`, over stdio. Claude Code starts it when it
+starts. It reads Liber's data directory directly, so the proxy needn't be running for it, and it
+opens no network port. The model passes a handle:
+- an offloaded item's, the 12 characters in its pointer note
+  (`[Liber: offloaded item 3f2a91c0d4e5 — ...]`);
+- a summary's, the `recall="..."` value on its `<liber:summary>` block. Recall returns the
+  range's original messages as a plain transcript, thinking left out.
+
+With `search`, only the matching lines come back, with a few lines around each. Without it,
+the content comes back in pages of about 4,000 tokens. The result arrives at the end of the
+conversation, so nothing earlier changes: the prompt cache holds and no reasoning is dropped,
+unlike `liber plan undo`. A recalled result stays in context, and costs tokens, until a later
+plan compacts it.
+
+The model learns about recall from the notes themselves. Set `LIBER_RECALL_HINTS=true` once
+the MCP server is added: new plan versions then say "recall it with `liber_recall("...")`" in
+pointer notes and add the handle to summary blocks. Versions made before keep their wording,
+so they keep their cached bytes. Liber keeps the originals of offloaded items and summarized
+ranges in `~/.liber/blobs/` from the first request that uses the version, whatever
+`LIBER_RECORD_BODIES` says.
+
 ## Configuration
 
 Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`).
@@ -158,7 +189,7 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_HOST` | `127.0.0.1` | Interface to bind. Keep it on loopback: anyone who can reach the port can spend your API key. |
 | `LIBER_PORT` | `8484` | Port to listen on. `liber serve --port` overrides it. |
 | `LIBER_UPSTREAM_BASE_URL` | `https://api.anthropic.com` | Where requests are forwarded. |
-| `LIBER_DATA_DIR` | `~/.liber` | Holds `liber.db` (and, later, offloaded content). |
+| `LIBER_DATA_DIR` | `~/.liber` | Holds `liber.db` and `blobs/` (the originals of offloaded and summarized content). |
 | `LIBER_RECORD_BODIES` | `true` | Store request/response bodies. Usage and latency are always stored. |
 | `LIBER_UPSTREAM_READ_TIMEOUT` | `600` | Longest silence (seconds) tolerated while streaming. |
 | `LIBER_IDLE_APPLY_SECONDS` | `300` | After this long idle, a pending plan version takes effect at the next new turn (§6). Matches the 5-minute prompt cache; use `3600` if your client uses the 1-hour cache. |
@@ -172,6 +203,10 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts). Unset: the worker is off and plans can't summarize. Never stored or logged. |
 | `LIBER_SUMMARY_MODEL` | `claude-haiku-5-5` | The model that writes summaries and topic labels. |
 | `LIBER_CARRY_FORWARD_REASONING` | `false` | Experiment (ADR 0004 A5): add "earlier decisions and why" notes, from the summarized turns' thinking text, to each summary. |
+| `LIBER_RECALL_HINTS` | `false` | New plan versions name the `liber_recall` tool in pointer notes and summary blocks ([ADR 0021](docs/decisions/0021-recall-through-mcp.md)). Turn it on once `claude mcp add liber -- liber mcp` is set up. |
+| `LIBER_RECALL_PAGE_TOKENS` | `4000` | `liber_recall` returns content in pages of about this many tokens. |
+| `LIBER_RECALL_CONTEXT_LINES` | `3` | With a search, lines shown before and after each matching line. |
+| `LIBER_RECALL_MAX_MATCHES` | `20` | With a search, at most this many matching lines per call. |
 | `LIBER_WAL_CHECKPOINT_SECONDS` | `1.0` | How often a background task copies SQLite's write-ahead log into `liber.db`. Requests never do it ([ADR 0008](docs/decisions/0008-wal-checkpoints-in-the-background.md)). |
 | `LIBER_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -219,7 +254,11 @@ Runs each task in `evals/tier2_tasks/` under these conditions (§12, [ADR 0015](
 - **D:** simulated client auto-compaction;
 - **E:** B plus the task's chosen items kept as they were: tool results (`keep_tool_results`) or
   the assistant's replies from given setup turns (`keep_assistant_text_of_turns`). Only tasks
-  that name some run E ([ADR 0016](docs/decisions/0016-keep-items-through-a-summary.md)).
+  that name some run E ([ADR 0016](docs/decisions/0016-keep-items-through-a-summary.md));
+- **F:** B plus recall: the plan is made with recall hints, the `liber_recall` tool is offered,
+  and the harness answers its calls from the run's own blob store. Only tasks with a
+  `recall_probe_question` (the probe worded to allow recall) run F. The report counts the recalls
+  and the tokens they added ([ADR 0021](docs/decisions/0021-recall-through-mcp.md)).
 
 A task can also give the model a small simulated workspace (`files`: `read_file` and `write_file`
 on real contents) and let the final questions use tools (`questions_may_use_tools`), as
@@ -231,7 +270,8 @@ whether the planted "needle" fact survived. Every request asks the API to fail, 
 thinking bound to other history, so a Liber mistake shows up as a 400 naming the block.
 
 Results go to `evals/history/<date>.json`, with a markdown report beside it: per-condition mean
-and spread, the comparisons (A vs B, C vs B, B and C vs D), and trends over earlier runs. It
+and spread, the comparisons (A vs B, C vs B, B and C vs D, and those for E and F), and trends
+over earlier runs. It
 refuses to run without `--live` and never runs in CI.
 
 Tests run fully offline. A fake upstream is plugged into the proxy's httpx client, plus a real
@@ -250,8 +290,10 @@ are recorded in [docs/decisions/](docs/decisions/).
   stored locally in `~/.liber/liber.db` unless `LIBER_RECORD_BODIES=false`. Liber creates
   `~/.liber` readable by you only (mode 700). Delete the database to remove everything (a
   `liber purge` command is planned).
-- Content you choose to edit is kept locally even with body recording off: offloaded originals
-  in `~/.liber/blobs/` (files mode 600) and summary text in the plan versions.
+- Content you choose to edit is kept locally even with body recording off: the originals of
+  offloaded items and summarized ranges in `~/.liber/blobs/` (files mode 600, for undo and
+  recall) and summary text in the plan versions. `liber mcp` only reads them, and gives them only
+  to the client that started it.
 - With `LIBER_WORKER_API_KEY` set, each completed exchange is sent to the summary model on the
   same upstream, and its summary is kept in `liber.db` (also with body recording off). That
   includes code blocks from the assistant's replies that the summarizer chose to keep word for

@@ -79,6 +79,11 @@ class Operation(BaseModel):
     # ("pinned": kept through the summary, docs/decisions/0016). Their text is part of `summary`;
     # this list says which items it came from (for show, the dashboard and the range check).
     pinned_item_ids: tuple[str, ...] = ()
+    # Whether this operation's text names the liber_recall tool (docs/decisions/0021): an offload's
+    # pointer note, a summary's frozen block (already part of `summary`). Fixed when the operation
+    # is created and copied into every later version, so turning LIBER_RECALL_HINTS on or off never
+    # changes what an existing operation renders (ADR 0004 A2). Plans stored before it read as False.
+    recall_hints: bool = False
 
 
 @dataclass(frozen=True, slots=True)

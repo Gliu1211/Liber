@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 from liber.model.anthropic import parse
 from liber.model.items import Operation, OperationKind
 from liber.plan import versions
+from liber.session import chain
 from liber.session.chain import Identity, StoreBusy, canonical_json, content_hash, has_numbers, identify, same_json
 from liber.session.store import Store
 
@@ -440,3 +441,164 @@ async def test_lines_after_the_header_in_the_same_block_still_count(store: Store
     b = await see(store, with_block("Be verbose."))
 
     assert b.session_id != a.session_id
+
+
+# --- Deferred tools (ADR 0022) ------------------------------------------------------------------
+# Modeled on what Claude Code 2.1.333 sent in the 2026-12-01 check: up-front tools, a deferred
+# placeholder, and an MCP tool that appears (deferred) only after the model loads it through
+# ToolSearch, at a different position in the list.
+
+SCHEMA = {"type": "object", "properties": {"command": {"type": "string"}}}
+BASH = {"name": "Bash", "description": "Run a shell command.", "input_schema": SCHEMA}
+TOOL_SEARCH = {"name": "ToolSearch", "description": "Load deferred tools by name.", "input_schema": SCHEMA}
+WRITE = {"name": "Write", "description": "Write a file.", "input_schema": SCHEMA}
+PLACEHOLDER = {
+    "name": "DeferredToolPlaceholder",
+    "description": "Stands in for tools not loaded yet.",
+    "input_schema": {"type": "object"},
+    "defer_loading": True,
+}
+RECALL = {
+    "name": "mcp__liber__liber_recall",
+    "description": "Read an item Liber offloaded or summarized.",
+    "input_schema": {"type": "object", "properties": {"handle": {"type": "string"}}, "required": ["handle"]},
+    "defer_loading": True,
+}
+
+
+def with_tools(body: dict[str, Any], *tools: dict[str, Any]) -> dict[str, Any]:
+    return {**body, "tools": list(tools)}
+
+
+def before_the_tool_load() -> dict[str, Any]:
+    return with_tools(claude_code_request("u1", "a1", "u2"), BASH, TOOL_SEARCH, PLACEHOLDER, WRITE)
+
+
+def after_the_tool_load() -> dict[str, Any]:
+    # The deferred tools moved: the placeholder now sits after Write, and the MCP tool is new.
+    return with_tools(claude_code_request("u1", "a1", "u2", "a2", "u3"), BASH, TOOL_SEARCH, WRITE, PLACEHOLDER, RECALL)
+
+
+def test_root_hash_leaves_deferred_tools_out() -> None:
+    system = "You are Claude Code."
+    up_front = chain.root_hash(system, [BASH, TOOL_SEARCH])
+
+    assert chain.root_hash(system, [BASH, PLACEHOLDER, TOOL_SEARCH]) == up_front
+    assert chain.root_hash(system, [BASH, TOOL_SEARCH, PLACEHOLDER, RECALL]) == up_front
+    # Only an explicit `defer_loading: true` defers a tool; up-front tools always count.
+    assert chain.root_hash(system, [BASH, TOOL_SEARCH, {**RECALL, "defer_loading": False}]) != up_front
+    assert chain.root_hash(system, [BASH]) != up_front
+
+
+async def test_loading_a_deferred_tool_mid_chat_is_the_same_conversation(store: Store) -> None:
+    """The 2026-12-01 check: the request after a ToolSearch load started a new session."""
+    a = await see(store, before_the_tool_load())
+    b = await see(store, after_the_tool_load())
+
+    assert (b.session_id, b.branch_id) == (a.session_id, a.branch_id)
+    assert not b.new_session and not b.new_branch
+    assert (b.known_messages, b.new_messages) == (3, 2)
+    # The same item ids, so a plan made before the load still points at the right items.
+    assert [item.id for item in parse(after_the_tool_load()).items[:3]] == [
+        item.id for item in parse(before_the_tool_load()).items
+    ]
+
+
+async def test_a_deferred_tool_changing_its_definition_does_not_split(store: Store) -> None:
+    a = await see(store, after_the_tool_load())
+    changed = after_the_tool_load()
+    changed["tools"][-1] = {**RECALL, "description": "Read back what Liber put away."}
+    changed["messages"] += [{"role": "assistant", "content": "a3"}, {"role": "user", "content": "u4"}]
+
+    b = await see(store, changed)
+
+    assert b.session_id == a.session_id and not b.new_session
+
+
+async def test_an_up_front_tool_change_still_starts_a_new_session(store: Store) -> None:
+    a = await see(store, before_the_tool_load())
+    changed = with_tools(claude_code_request("u1", "a1", "u2", "a2", "u3"), BASH, TOOL_SEARCH, PLACEHOLDER)
+
+    b = await see(store, changed)  # Write is gone from the up-front tools
+
+    assert b.new_session and b.session_id != a.session_id
+
+
+async def test_a_tool_moving_between_up_front_and_deferred_starts_a_new_session(store: Store) -> None:
+    # The model's up-front view changed, so this is a different starting point (ADR 0022).
+    a = await see(store, before_the_tool_load())
+    moved = with_tools(
+        claude_code_request("u1", "a1", "u2", "a2", "u3"),
+        BASH,
+        TOOL_SEARCH,
+        PLACEHOLDER,
+        {**WRITE, "defer_loading": True},
+    )
+
+    b = await see(store, moved)
+
+    assert b.new_session and b.session_id != a.session_id
+
+
+async def test_a_plan_made_before_a_deferred_tool_load_still_applies_after_it(store: Store) -> None:
+    before = before_the_tool_load()
+    a = await see(store, before)
+    assert a.session_id is not None
+    offload = Operation(kind=OperationKind.OFFLOAD, item_ids=(parse(before).items[0].id,), note="opening")
+    await versions.create(store, a.session_id, (offload,))
+    await versions.apply(store, a.session_id)
+
+    b = await see(store, after_the_tool_load())
+
+    assert b.session_id == a.session_id
+    assert b.plan.pending is not None and b.plan.apply_requested
+
+
+def test_parse_reuses_the_previous_request_across_a_deferred_tool_load() -> None:
+    # ADR 0007's reuse keys on equal chain hashes, which now survive the load.
+    previous = parse(before_the_tool_load())
+
+    reused = parse(after_the_tool_load(), previous=previous)
+
+    assert reused.root_hash == previous.root_hash
+    assert reused.chain_hashes == parse(after_the_tool_load()).chain_hashes
+    assert reused.messages[:3] == previous.messages
+
+
+@pytest.mark.parametrize(
+    ("tool", "deferred"),
+    [
+        ({"name": "x", "defer_loading": True}, True),
+        ({"name": "x", "defer_loading": False}, False),
+        ({"name": "x", "defer_loading": "true"}, False),  # only the JSON value true defers
+        ({"name": "x", "defer_loading": 1}, False),
+        ({"name": "x", "defer_loading": None}, False),
+        ({"name": "x"}, False),
+        ("not a tool object", False),
+    ],
+)
+def test_only_defer_loading_true_defers_a_tool(tool: Any, deferred: bool) -> None:
+    assert chain.is_deferred(tool) is deferred
+
+
+@pytest.mark.parametrize("tools", [None, [], "not a list", {"name": "x"}])
+def test_missing_or_odd_tools_hash_like_no_tools(tools: Any) -> None:
+    assert chain.up_front_tools(tools) == []
+    assert chain.root_hash("You are Claude Code.", tools) == chain.root_hash("You are Claude Code.", [])
+
+
+async def test_chats_stored_before_this_change_start_a_new_session_once(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0022's one-time cost: an old session's h_0 included its deferred tools."""
+    monkeypatch.setattr(chain, "is_deferred", lambda tool: False)  # the hashing before ADR 0022
+    old = await see(store, before_the_tool_load())
+    monkeypatch.undo()
+
+    first_after = await see(store, after_the_tool_load())
+    next_turn = after_the_tool_load()
+    next_turn["messages"] += [{"role": "assistant", "content": "a3"}, {"role": "user", "content": "u4"}]
+    second_after = await see(store, next_turn)
+
+    assert first_after.new_session and first_after.session_id != old.session_id
+    assert second_after.session_id == first_after.session_id and not second_after.new_session

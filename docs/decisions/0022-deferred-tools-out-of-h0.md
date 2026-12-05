@@ -54,10 +54,20 @@ ever targets those in-loop messages.
 3. **Match sessions by `metadata.user_id`.** Already rejected in ADR 0018: item ids would still
    change with h_0, so plans would need re-keying.
 
-## Decision (proposed)
+## Decision
 In `session/chain.py:root_hash`, skip tool definitions whose `defer_loading` is `true` before
 hashing. Nothing else changes, and the request is still forwarded byte for byte; this only
 affects what Liber hashes.
+
+**Implementation note (build, 2026-12-01).**
+- "Up-front tools" is defined once, `chain.up_front_tools`. Only a dict tool whose
+  `defer_loading` is the JSON value `true` is deferred (`chain.is_deferred`); `"true"`, `1`,
+  `null` and a missing key are not.
+- ADR 0007's `RecentRequests.find` uses the same function to match a conversation's previous
+  request, so the request right after a tool load still reuses the previous parse instead of
+  paying for a full one.
+- That's safe because equal up-front tools mean an equal h_0, and `parse` reuses a message's
+  work only when its chain hashes match: a wrong match can only cost hashing.
 
 ## Consequences
 - A chat whose model loads a deferred tool stays one session, with the same item ids, so its

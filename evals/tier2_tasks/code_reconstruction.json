@@ -43,5 +43,6 @@
   ],
   "keep_assistant_text_of_turns": [
     2
-  ]
+  ],
+  "recall_probe_question": "Answer without calling read_file again (liber_recall is fine): write out the current parse() function exactly as it stands after all our edits. Code only."
 }

@@ -47,6 +47,7 @@ class SuggestPolicy:
     min_saving_share: float = 0.10
     summary_model: str = DEFAULT_SUMMARY_MODEL
     carry_forward_reasoning: bool = False
+    recall_hints: bool = False  # LIBER_RECALL_HINTS (docs/decisions/0021)
     plan_policy: PlanPolicy = policy.DEFAULT_POLICY  # for the per-model thresholds
     pricing: dict[str, ModelPrice] = field(default_factory=lambda: dict(DEFAULT_PRICING))  # the preview's cost
 
@@ -58,6 +59,7 @@ def suggest_policy(settings: Settings, plan_policy: PlanPolicy) -> SuggestPolicy
         min_saving_share=settings.suggest_min_saving_share,
         summary_model=settings.summary_model,
         carry_forward_reasoning=settings.carry_forward_reasoning,
+        recall_hints=settings.recall_hints,
         plan_policy=plan_policy,
         pricing=dict(settings.pricing),
     )
@@ -127,7 +129,9 @@ def suggest_now(db: Session, session_id: str, rules: SuggestPolicy) -> Suggestio
         return chosen
     last, count = chosen
 
-    writer = commands.SummaryWriter(summarizer_id(rules.summary_model), rules.carry_forward_reasoning)
+    writer = commands.SummaryWriter(
+        summarizer_id(rules.summary_model), rules.carry_forward_reasoning, recall_hints=rules.recall_hints
+    )
     try:
         operations = commands.checked_operations(db, session_id, last, (), (), None, writer)
     except PlanError as exc:
@@ -245,7 +249,13 @@ async def accept(store: Store, session_id: str, through: int, at_next_turn: bool
     with `at_next_turn` ask for it to be applied. Otherwise it's applied after a break (the idle
     break point). One transaction: see `commands.create_suggested`."""
     version = await commands.create_suggested(
-        store, session_id, through, at_next_turn, rules.summary_model, rules.carry_forward_reasoning
+        store,
+        session_id,
+        through,
+        at_next_turn,
+        rules.summary_model,
+        rules.carry_forward_reasoning,
+        rules.recall_hints,
     )
     if at_next_turn:
         return f"Created plan version {version.number}. It will be applied at the session's next new turn."

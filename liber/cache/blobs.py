@@ -1,7 +1,8 @@
-"""The on-disk blob store: offloaded content, kept by its hash (ARCHITECTURE.md §4 offload, §8).
+"""The on-disk blob store: replaced content, kept by its hash (ARCHITECTURE.md §4 offload, §8).
 
 When a plan offloads an item, the model gets a pointer note instead of the content, and the
-original is kept here so the user can see it and restore it (undo). Layout:
+original is kept here so the user can see it and restore it (undo), and the model can recall
+it. The blocks of summarized ranges are kept here too, for recall (docs/decisions/0021). Layout:
 
     <data dir>/blobs/<first 2 hex digits of the hash>/<full SHA-256 hex>
 
@@ -18,6 +19,7 @@ import tempfile
 from pathlib import Path
 
 HASH = re.compile(r"[0-9a-f]{64}")
+HASH_PREFIX = re.compile(r"[0-9a-f]{2,64}")
 
 
 class BlobStore:
@@ -51,6 +53,21 @@ class BlobStore:
             Path(temporary).unlink(missing_ok=True)
             raise
         return path
+
+    def find(self, prefix: str) -> list[str]:
+        """The hashes of the stored blobs whose name starts with `prefix` (at least 2 hex digits).
+
+        Recall handles are hash prefixes (docs/decisions/0021). Only the one directory the prefix
+        names is listed; temporary files of a write in progress aren't blobs.
+        """
+        if not HASH_PREFIX.fullmatch(prefix):
+            raise ValueError("not a hex prefix of 2 to 64 digits")
+        directory = self.root / prefix[:2]
+        if not directory.is_dir():
+            return []
+        return sorted(
+            path.name for path in directory.iterdir() if HASH.fullmatch(path.name) and path.name.startswith(prefix)
+        )
 
     def get(self, content_hash: str) -> bytes | None:
         """The blob's bytes, or None if it's missing or damaged (its bytes don't match its name)."""
