@@ -670,3 +670,25 @@ Template:
   - A dashboard "Delete session" button: the dashboard runs inside the proxy, which a purge needs stopped. It would need a different design, e.g. the proxy dropping the session from memory itself.
   - Blobs orphaned by an interrupted write or purge are only removed by a full purge.
 - Next step: owner decides ADR 0023.
+
+## 2026-12-05 — `liber purge` asks before deleting (ADR 0023 amended, still Proposed)
+- Asked by the owner: a confirmation before purging, with a message on how to turn it off.
+- Done:
+  - `liber purge` and `liber purge --session ID` say what they will delete, then ask "Delete it? [y/N]" (`cli.confirm`). Anything but `y`/`yes` deletes nothing, and so do Ctrl-D and Ctrl-C.
+  - With the question comes how to stop it: "(To skip this question: add --yes for this run, or set LIBER_PURGE_CONFIRM=false to stop being asked.)"
+  - `--yes` skips it for one run. The new setting `LIBER_PURGE_CONFIRM` (default `true`) turns it off.
+  - With no terminal on stdin (a script, a pipe), nothing is deleted without `--yes`; it doesn't hang waiting for an answer.
+  - This replaces the earlier dry run without `--yes`. `--vacuum` deletes nothing, so it doesn't ask.
+  - **A change for scripts:** every "nothing deleted" (a no, Ctrl-C, no terminal) now exits with 1. Running without `--yes` used to exit 0 after the dry run.
+  - The purge deletes the session shown in the question, by its exact id, so a prefix can't name another session by the time the user answers.
+  - README (purge paragraph and settings table) and ADR 0023 decision 4 updated.
+- Tests:
+  - the question and its hint; no, Enter, `y`/`Y`/` yes `; Ctrl-D/Ctrl-C;
+  - no terminal, for one session and for everything;
+  - `LIBER_PURGE_CONFIRM=false` deleting without asking, and `--yes` on a terminal;
+  - a full purge answered yes;
+  - a bad session id refused before any question;
+  - `--vacuum` never asking.
+- Review: independent reviewer run. No must-fix. Done: the tests above; the exact session id kept from question to purge; exit code 1 for every "nothing deleted", recorded in the ADR; stale "dry run" wording.
+- make check: pass
+- Next step: owner decides ADR 0023.
