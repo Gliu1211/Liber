@@ -203,10 +203,13 @@ async def create(
     summary_model: str = DEFAULT_SUMMARY_MODEL,
     carry_forward_reasoning: bool = False,
     pin: tuple[str, ...] = (),
+    recall_hints: bool = False,
 ) -> str:
     """Make a new pending plan version: the newest version plus these edits.
 
     `pin`: items inside the summarized range to keep as they were (docs/decisions/0016).
+    `recall_hints`: the new operations' texts name liber_recall (LIBER_RECALL_HINTS,
+    docs/decisions/0021); operations from earlier versions keep theirs.
 
     One transaction (BEGIN IMMEDIATE): two commands run at once can't both build on the same
     version and number their summaries alike.
@@ -216,7 +219,7 @@ async def create(
     # Pinned text is read before the write transaction: parsing recorded bodies can take a while,
     # and the proxy must not wait on the write lock meanwhile (hard rule 1).
     blocks = await store.run(lambda db: blocks_to_pin(db, session_id, pin)) if pin else {}
-    writer = SummaryWriter(summarizer_id(summary_model), carry_forward_reasoning, pin, blocks)
+    writer = SummaryWriter(summarizer_id(summary_model), carry_forward_reasoning, pin, blocks, recall_hints)
     version = await store.run(
         lambda db: create_now(db, session_id, summarize_through, offload, delete, note, now, writer), immediate=True
     )
@@ -230,6 +233,7 @@ async def create_suggested(
     at_next_turn: bool,
     summary_model: str = DEFAULT_SUMMARY_MODEL,
     carry_forward_reasoning: bool = False,
+    recall_hints: bool = False,
 ) -> versions.PlanVersion:
     """Accept a suggested plan (docs/decisions/0020): one transaction, so nothing can slip in between.
 
@@ -239,7 +243,7 @@ async def create_suggested(
     the version and, with `at_next_turn`, asks for this version, and no other, to be applied.
     """
     now = datetime.now(UTC)
-    writer = SummaryWriter(summarizer_id(summary_model), carry_forward_reasoning)
+    writer = SummaryWriter(summarizer_id(summary_model), carry_forward_reasoning, recall_hints=recall_hints)
 
     def write(db: Session) -> versions.PlanVersion:
         pending = versions.read_state(db.connection(), session_id).pending
@@ -304,7 +308,9 @@ def checked_operations(
     if summarize_through is not None:
         operations.append(summary_through(db, state, items, summarize_through, writer))
     if offload:
-        operations.append(Operation(kind=OperationKind.OFFLOAD, item_ids=offload, note=note))
+        operations.append(
+            Operation(kind=OperationKind.OFFLOAD, item_ids=offload, note=note, recall_hints=writer.recall_hints)
+        )
     if delete:
         operations.append(Operation(kind=OperationKind.DELETE, item_ids=delete))
     if not operations:
@@ -355,12 +361,13 @@ def live_start(state: versions.PlanState, items: list[ItemRecord]) -> int:
 
 @dataclass(frozen=True)
 class SummaryWriter:
-    """Which of the worker's summaries a new plan version uses."""
+    """How a new plan version's texts are written: which of the worker's summaries it uses, and more."""
 
     summarizer: str  # summarizer_id(summary model)
     carry_forward_reasoning: bool  # include the notes (and wait for them)
     pin: tuple[str, ...] = ()  # items to keep through the summary
     pin_blocks: dict[str, dict[str, Any]] = field(default_factory=dict)  # their blocks (and their tool calls')
+    recall_hints: bool = False  # name liber_recall in pointer notes and frozen blocks (docs/decisions/0021)
 
 
 def summary_through(
@@ -393,7 +400,9 @@ def summary_through(
     if not writer.carry_forward_reasoning:
         chosen = [replace(summary, notes=None) for summary in chosen]  # notes only with the setting on
     pinned = pinned_items(items, first, last, writer.pin, writer.pin_blocks)
-    return summarize_operation(items, first, last, len(summaries) + 1, summaries=chosen, pinned=pinned)
+    return summarize_operation(
+        items, first, last, len(summaries) + 1, summaries=chosen, pinned=pinned, recall_hints=writer.recall_hints
+    )
 
 
 def pinned_items(

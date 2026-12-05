@@ -4,6 +4,7 @@ import hashlib
 import json
 import stat
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -66,6 +67,59 @@ async def test_offloading_keeps_the_original_where_the_content_cache_says(
     assert entry.blob_path == str(app.state.blobs.path_for(tool_result.content_hash))
     assert stored == chain.canonical_block(tool_result.block).encode("utf-8")
     assert hashlib.sha256(stored).hexdigest() == tool_result.content_hash
+
+
+async def test_originals_are_noted_a_batch_per_transaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Short transactions: the request path's identify() needs the same write lock.
+    monkeypatch.setattr(content, "RECORD_BATCH", 3)
+    request = json.loads((FIXTURES / "requests" / "long_session_101.json").read_text(encoding="utf-8"))
+    items = [i for i in parse(request).items if i.kind is not Kind.THINKING][:10]
+    unique = {i.content_hash for i in items}
+    store = Store(tmp_path / "liber.db")
+    await store.create_tables()
+    transactions = 0
+    run = store.run
+
+    async def counted(work: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal transactions
+        transactions += 1
+        return await run(work, *args, **kwargs)
+
+    monkeypatch.setattr(store, "run", counted)
+    try:
+        stored = await content.keep_originals(store, BlobStore(tmp_path / "blobs"), items)
+        entries = [await run(lambda db, h=h: content.lookup(db.connection(), h)) for h in unique]
+    finally:
+        await store.close()
+
+    assert stored == len(items)
+    assert transactions == 4  # 10 items, 3 per transaction
+    assert all(entry is not None and entry.blob_path for entry in entries)
+
+
+def test_find_lists_the_hashes_that_start_with_a_prefix(tmp_path: Path) -> None:
+    blobs = BlobStore(tmp_path / "blobs")
+    digests = []
+    for n in range(40):  # enough that some share their first two digits (one directory)
+        data = f"blob {n}".encode()
+        digests.append(hashlib.sha256(data).hexdigest())
+        blobs.put(digests[-1], data)
+    shared = next(d[:2] for d in digests if sum(other.startswith(d[:2]) for other in digests) > 1)
+    some = digests[0]
+    (blobs.root / some[:2] / f".tmp-{some}").write_bytes(b"a write in progress")
+
+    assert blobs.find(some) == [some]
+    assert blobs.find(some[:12]) == [some]
+    assert blobs.find(shared) == sorted(d for d in digests if d.startswith(shared))
+    unused = next(f"{n:02x}" for n in range(256) if not any(d.startswith(f"{n:02x}") for d in digests))
+    assert blobs.find(unused) == []  # no such directory
+
+
+@pytest.mark.parametrize("prefix", ["", "a", "../etc", "ABCDEF", "xyz123", "a" * 65, "ab/cd", "ab\ncd"])
+def test_find_takes_only_a_hex_prefix(tmp_path: Path, prefix: str) -> None:
+    # Recall checks the handle first; this is the second guard: no path out of the store.
+    with pytest.raises(ValueError, match="hex prefix"):
+        BlobStore(tmp_path / "blobs").find(prefix)
 
 
 def test_a_damaged_blob_reads_as_missing_and_is_rewritten(tmp_path: Path) -> None:

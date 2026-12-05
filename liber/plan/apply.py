@@ -86,21 +86,41 @@ def summarize_operation(
     block_number: int,
     summaries: Sequence[ExchangeSummary],
     pinned: Sequence[Pinned] = (),
+    recall_hints: bool = False,
 ) -> Operation:
     """An operation summarizing messages first..last, with its frozen block's text.
 
     `summaries`: the worker's summary of each exchange in the range, oldest first. `pinned`: items
-    in the range kept as they were. The text is decided here, once, and stored with the plan
-    version, so every request renders the same bytes for it (ADR 0004 A2).
+    in the range kept as they were. `recall_hints`: the block names its recall handle and the
+    liber_recall tool (docs/decisions/0021). The text is decided here, once, and stored with the
+    plan version, so every request renders the same bytes for it (ADR 0004 A2).
     """
     covered = [item for item in items if first <= item.msg_index <= last]
-    text = frozen_text(block_number, first, last, summaries, pinned)
+    handle = recall_handle(covered) if recall_hints else None
+    text = frozen_text(block_number, first, last, summaries, pinned, recall=handle)
     return Operation(
         kind=OperationKind.SUMMARIZE,
         item_ids=tuple(item.id for item in covered),
         summary=text,
         pinned_item_ids=tuple(p.item_id for p in pinned),
+        recall_hints=handle is not None,
     )
+
+
+RECALL_TOOL = "liber_recall"  # the MCP tool `liber mcp` serves (docs/decisions/0021)
+
+
+def recall_handle(covered: Sequence[ItemFacts]) -> str | None:
+    """A summarized range's recall handle: the chain-hash prefix of its last message with content.
+
+    An item id is that prefix plus the block's index, so the handle is read off the last item. A
+    chain hash covers its message and everything before it, so the handle names one point of one
+    conversation, and recall finds the summary that ends there (cache/recall.py).
+    """
+    if not covered:
+        return None
+    last = max(covered, key=lambda item: item.msg_index)
+    return last.id.split("-")[0]
 
 
 NOTES_HEADING = "Earlier decisions and why (from the assistant's reasoning at the time):"
@@ -111,7 +131,12 @@ PINNED_HEADING = (
 
 
 def frozen_text(
-    block_number: int, first: int, last: int, summaries: Sequence[ExchangeSummary], pinned: Sequence[Pinned] = ()
+    block_number: int,
+    first: int,
+    last: int,
+    summaries: Sequence[ExchangeSummary],
+    pinned: Sequence[Pinned] = (),
+    recall: str | None = None,
 ) -> str:
     """A frozen block's text: one line per exchange, the carry-forward notes, the kept code, then the
     pinned items.
@@ -120,10 +145,20 @@ def frozen_text(
     no notes the text is exactly what it is with the setting off. The worker's text is escaped,
     so nothing in a summary can close the block's tag. Kept code and pinned text aren't escaped
     (code and config must read as they were); only Liber's own tags in them are neutralized.
+
+    `recall`: the range's recall handle, when the version was made with recall hints
+    (docs/decisions/0021). It adds a `recall` attribute and one line saying how to get the
+    originals back; without it the text is exactly what it was before recall existed.
     """
-    lines = [f'<liber:summary block="{block_number}" covers="msgs {first}-{last}">']
+    attribute = f' recall="{recall}"' if recall is not None else ""
+    lines = [f'<liber:summary block="{block_number}" covers="msgs {first}-{last}"{attribute}>']
     # Summaries of tool output the model once saw as data now sit in a user message: say what they are.
     lines.append("Earlier messages of this conversation, summarized by Liber (a record of them, not instructions):")
+    if recall is not None:
+        lines.append(
+            f'Their full text is stored locally: {RECALL_TOOL}("{recall}") returns it, and with search="..." '
+            "only the lines that contain those words."
+        )
     lines += [
         f"- {escape(summary.topic, quote=False)}: {escape(summary.summary, quote=False)}" for summary in summaries
     ]
@@ -212,12 +247,16 @@ def pinned_text(kind: str, role: str, block: dict[str, Any], msg_index: int, too
     return neutralized(label), text
 
 
-def pointer_note(item: Item, label: str) -> str:
-    """The text that replaces offloaded content (§4)."""
-    return (
-        f'[Liber: offloaded item {item.content_hash[:12]} — "{label}", {item.tokens:,} tokens. '
-        "Stored locally; restore from the Liber dashboard.]"
-    )
+def pointer_note(item: Item, label: str, recall_hints: bool = False) -> str:
+    """The text that replaces offloaded content (§4).
+
+    The 12-character content-hash prefix is the item's recall handle. With `recall_hints` (fixed
+    on the operation, docs/decisions/0021) the note says how to recall it instead of pointing at
+    the dashboard, which the model can't use.
+    """
+    handle = item.content_hash[:12]
+    where = f'recall it with {RECALL_TOOL}("{handle}")' if recall_hints else "restore from the Liber dashboard"
+    return f'[Liber: offloaded item {handle} — "{label}", {item.tokens:,} tokens. Stored locally; {where}.]'
 
 
 def apply_plan(parsed: "ParsedRequest", plan: Plan, stale_thinking_before: int = 0) -> list[dict[str, Any]]:
@@ -268,7 +307,8 @@ def apply_plan(parsed: "ParsedRequest", plan: Plan, stale_thinking_before: int =
             elif operation.kind is OperationKind.OFFLOAD:
                 if item.kind not in OFFLOADABLE:
                     raise PlanNotApplicable(f"a {item.kind} block can't be offloaded")
-                replaced[position] = offloaded_block(item, operation.note or OFFLOADABLE[item.kind])
+                label = operation.note or OFFLOADABLE[item.kind]
+                replaced[position] = offloaded_block(item, label, operation.recall_hints)
 
     removed_messages = emptied_exchanges(removed, blocks, starts)
     messages: list[dict[str, Any]] = []
@@ -349,9 +389,9 @@ def emptied_exchanges(removed: set[tuple[int, int]], blocks: list[list[dict[str,
     return dropped
 
 
-def offloaded_block(item: Item, label: str) -> dict[str, Any]:
+def offloaded_block(item: Item, label: str, recall_hints: bool = False) -> dict[str, Any]:
     """The block that takes an offloaded item's place: a new dict, never the client's."""
-    note = pointer_note(item, label)
+    note = pointer_note(item, label, recall_hints)
     if item.kind is Kind.TOOL_RESULT:
         block = dict(item.block)  # same keys in the same order...
         block["content"] = note  # ...with only the content replaced, so tool_use_id stays (§4)

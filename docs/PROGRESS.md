@@ -585,3 +585,51 @@ Template:
   - `find` compares the raw `system`, so after a client update mid-chat (ADR 0018) one request re-parses fully. That's harmless and pre-existing.
   - Confirm on a real recorded chat that Claude Code merges the `ToolSearch` round into the next tool round (ADR 0022 Context).
 - Next step: owner merges #31, then this PR. Then ADR 0021 (recall) step 1, after the owner confirms the MCP library choice.
+
+## 2026-12-04 — ADR 0021 built (step 1): recall through MCP
+- Owner confirmed the library: the official MCP Python SDK (low-level server API).
+- Done:
+  - **Hints (`plan/apply.py`, `plan/commands.py`, `plan/suggest.py`):** `Operation.recall_hints`, set from `LIBER_RECALL_HINTS` (default off) when an operation is made and never changed after. With hints on:
+    - a pointer note ends `recall it with liber_recall("<12 hex>")` instead of naming the dashboard;
+    - a summary's tag gets `recall="<16 hex>"` and one line saying what `liber_recall` returns.
+    - With hints off every text is byte-identical to before.
+  - **Originals (`pipeline.py`, `app.py`, `cache/content.py`):** the items a version offloads or summarizes, thinking left out, are kept as blobs. The app lists them once per session and version and writes them in a background task; the blob paths are noted 200 per transaction.
+  - **Recall (`cache/recall.py`, `cache/blobs.py`):** `recall(handle, search, page)`.
+    - A 12+ hex handle is a blob prefix (`BlobStore.find`, one directory listed). A 16 hex handle is tried as a summary first: its items, from the database, become a plain transcript (`[message N, role]`, tool calls and results labelled, thinking left out, images named).
+    - `search` returns matching lines with context; output is paged at about 4,000 tokens.
+    - Everything comes back inside `<liber:recalled …>`, neutralized, with a line saying it's a record, not instructions.
+    - Bad, unknown, ambiguous or damaged handles are tool errors the model can read.
+  - **`liber mcp` (`mcp_server.py`, `cli.py`):** one read-only tool over stdio. It opens the database per call, only if the proxy has made one, and never creates it. Logs go to stderr. The SDK is imported only by this command (about 0.45 s at start).
+  - **Settings:** `LIBER_RECALL_HINTS`, `LIBER_RECALL_PAGE_TOKENS`, `LIBER_RECALL_CONTEXT_LINES`, `LIBER_RECALL_MAX_MATCHES`.
+  - **Evals:**
+    - Tier 1 checks determinism and prefix stability with hints off and on.
+    - Tier 2 has condition F (B + recall). It runs on the two tasks with a `recall_probe_question`, offers the tool from the first request, and reports F vs B, A vs F and each run's recalls.
+  - **Docs:** README section "Letting the model recall what Liber took out" (setup: `claude mcp add liber -- liber mcp`), ARCHITECTURE.md D3/§11/§14 and module layout, ADR 0021 implementation note.
+- Decisions (in the ADR's implementation note):
+  - Hints per operation, not per version. Per version, a new version with hints on would rewrite earlier offloads' notes, so even a minor compaction would change history.
+  - A summary's handle is the chain-hash prefix of its range's last message, which is its items' id prefix; any message of the range finds it.
+  - F's probe has its own wording: the usual one says "without calling any tools", which rules recall out.
+- Checked offline with Claude Code 2.1.337 (fake API, scratch HOME):
+  - `claude mcp add liber -- liber mcp` connects;
+  - the model loads the deferred tool through ToolSearch, calls `mcp__liber__liber_recall`, and gets the wrapped text back.
+  - Claude Code again merged the ToolSearch round into the next tool round. Recordings not committed (they hold Claude Code's system prompt and paths).
+- Tests: `tests/test_recall.py`, `tests/test_mcp_server.py` (in-process and a real stdio subprocess), and additions to `test_blobs.py`, `test_evals_tier1.py`, `test_tier2.py`.
+- Review: independent reviewer run. No hard-rule violations. Fixed:
+  - the PROGRESS entry (this one);
+  - blob paths noted in one long transaction → 200 per transaction;
+  - originals listed on every request of a version → once per version, from the app;
+  - two concurrent first requests both wrote → the version is marked when its write starts and unmarked if it fails;
+  - `liber mcp`: the database opened outside the `try`, a hard-coded version;
+  - an invalid handle echoed back in full → cut at 80 characters;
+  - Tier 2's recall stand-in could abort a repeat on an exception → a tool error, as in `liber mcp`;
+  - missing tests: `BlobStore.find`, the once-per-version memo and its retry, an unreadable database, a failing recall in Tier 2, batched records;
+  - wording: F's token cost includes the tool definition and hints (report and docstring); why one session is enough for a summary lookup; `result_text` readability.
+  - Not changed: the reviewer's partial-range concern. A version renders only for requests that have every item it names (`apply_plan` raises `PlanNotApplicable` otherwise), so each request of a version replaces the same items; the reason is now in `spawn_keep_originals`'s docstring.
+- make check: pass (619 tests; Tier 1 unchanged, baseline untouched).
+- Open issues / proposed follow-ups (owner to decide):
+  - Run Tier 2 live with F (needs a real key; not run here).
+  - Tune the recall defaults (page size, context, matches) while dogfooding.
+  - Images in recalled content come back as `[image: not returned by recall]`; MCP can return image content, if that's wanted.
+  - Other MCP tools (status, suggestions, plan edits) are out of ADR 0021's scope: a later ADR, once recall has data.
+  - Confirm the ToolSearch merge on a real recorded chat (still open from ADR 0022).
+- Next step: owner merges #32 (ADR 0022), then this PR (stacked on it).
