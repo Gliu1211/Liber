@@ -191,6 +191,7 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_UPSTREAM_BASE_URL` | `https://api.anthropic.com` | Where requests are forwarded. |
 | `LIBER_DATA_DIR` | `~/.liber` | Holds `liber.db` and `blobs/` (the originals of offloaded and summarized content). |
 | `LIBER_RECORD_BODIES` | `true` | Store request/response bodies. Usage and latency are always stored. |
+| `LIBER_PURGE_CONFIRM` | `true` | `liber purge` asks "Delete it? [y/N]" before deleting. `false`: it deletes without asking (`--yes` does that for one run). |
 | `LIBER_UPSTREAM_READ_TIMEOUT` | `600` | Longest silence (seconds) tolerated while streaming. |
 | `LIBER_IDLE_APPLY_SECONDS` | `300` | After this long idle, a pending plan version takes effect at the next new turn (§6). Matches the 5-minute prompt cache; use `3600` if your client uses the 1-hour cache. |
 | `LIBER_CONTEXT_THRESHOLDS` | 0.7 for 200k windows, 0.2 for 1M windows | Per model (JSON, model id prefix → share of the context window): past it, a chat is marked in the dashboard and, with auto-apply, compacted ([ADR 0020](docs/decisions/0020-suggested-plans.md)). Replaces the whole table. |
@@ -291,14 +292,16 @@ are recorded in [docs/decisions/](docs/decisions/).
   `~/.liber` readable by you only (mode 700).
 - `liber purge` deletes what Liber stored ([ADR 0023](docs/decisions/0023-liber-purge.md)): all
   of it, or one session with `--session ID` (the id from `liber plan show` or the dashboard, or 8+
-  characters of it). Without `--yes` it only says what it would delete. Stop `liber serve` first.
+  characters of it). It says what it will delete and asks "Delete it? [y/N]" first; `--yes` skips
+  the question for one run, and `LIBER_PURGE_CONFIRM=false` stops it being asked. Without a
+  terminal to answer in (a script), it deletes nothing unless given `--yes`. Stop `liber serve` first.
   It refuses while something answers on Liber's port, since a running proxy would record a chat
   again.
   - One session's purge deletes its requests, items, plan versions, summaries and token counts,
     and its originals, except those another session also has (that session's recall needs
     them). It then vacuums the database so the deleted text doesn't stay in free pages.
   - Requests Liber never tied to a session (it couldn't read or identify them) aren't part of
-    any session: the dry run counts them, and only a full `liber purge` removes them.
+    any session: purge counts them before asking, and only a full `liber purge` removes them.
   - If a file can't be deleted (on Windows, one another program has open), purge says what's
     left and exits with 1. `liber purge --vacuum` finishes a vacuum that was held back.
   - Like any deleted file, the bytes may stay on the disk itself until the filesystem reuses the

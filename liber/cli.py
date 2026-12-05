@@ -8,6 +8,7 @@ Kept separate from app.py so that building the app (tests) never starts a server
 import argparse
 import asyncio
 import ipaddress
+import sys
 
 import structlog
 import uvicorn
@@ -44,12 +45,12 @@ def main(argv: list[str] | None = None) -> None:
         "mcp", help="serve the liber_recall tool over stdio, for an MCP client (claude mcp add liber -- liber mcp)"
     )
     purging = commands.add_parser(
-        "purge", help="delete Liber's stored data: everything, or one session (says what first; --yes deletes)"
+        "purge", help="delete Liber's stored data: everything, or one session (says what, then asks first)"
     )
     target = purging.add_mutually_exclusive_group()
     target.add_argument("--session", metavar="ID", help="only this session (its id, or 8+ characters of it)")
     target.add_argument("--vacuum", action="store_true", help="only vacuum: finish a purge that couldn't")
-    purging.add_argument("--yes", action="store_true", help="delete it (without this, only say what would go)")
+    purging.add_argument("--yes", action="store_true", help="don't ask before deleting (for this run)")
     purging.add_argument("--port", type=int, help="the port `liber serve` uses, if not LIBER_PORT (checked first)")
     args = parser.parse_args(argv)
 
@@ -159,7 +160,10 @@ def run_plan_command(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def run_purge(args: argparse.Namespace, settings: Settings) -> int:
-    """`liber purge [--session ID | --vacuum] [--yes] [--port N]` (docs/decisions/0023); returns the exit code."""
+    """`liber purge [--session ID | --vacuum] [--yes] [--port N]` (docs/decisions/0023); returns the exit code.
+
+    It says what it will delete and asks first (`confirm`); `--vacuum` deletes nothing, so it doesn't ask.
+    """
     host = "127.0.0.1" if settings.host in ("0.0.0.0", "::", "") else settings.host
     port = args.port or settings.port
     if purge.proxy_running(host, port):
@@ -172,28 +176,39 @@ def run_purge(args: argparse.Namespace, settings: Settings) -> int:
         if not purge.stored_files(settings):
             print(f"Nothing to delete: no Liber data in {settings.data_dir}.")
             return 0
-        if not args.yes:
-            print(f"Would delete {purge.describe_everything(settings)}. Run again with --yes to delete it.")
-            return 0
-        return report(purge.purge_everything(settings))
+        stop = confirm(f"{purge.describe_everything(settings)}.", args.yes, settings.purge_confirm)
+        return stop if stop is not None else report(purge.purge_everything(settings))
+    chosen = args.session  # the session the user confirms; then its exact id, not the prefix
     if not settings.db_path.exists():
         print(f"liber purge: no Liber database at {settings.db_path}.")
         return 1
+
+    async def described() -> purge.SessionData:
+        store = Store(settings.db_path)
+        try:  # reads only: an older database isn't upgraded unless something is deleted
+            return await purge.find_session_data(store, args.session)
+        finally:
+            await store.close()
 
     async def run() -> purge.Outcome:
         store = Store(settings.db_path)
         try:
             if args.vacuum:
                 return await purge.vacuum_only(store)
-            if not args.yes:  # a dry run reads only: no migration of an older database
-                data = await purge.find_session_data(store, args.session)
-                return purge.Outcome(f"Would delete {data.describe()} Run again with --yes to delete it.", True)
             await store.create_tables()  # a database from an older version may lack later tables
-            return await purge.purge_session(store, BlobStore(settings.blobs_dir), args.session)
+            return await purge.purge_session(store, BlobStore(settings.blobs_dir), chosen)
         finally:
             await store.close()
 
     try:
+        if not args.vacuum:
+            data = asyncio.run(described())
+            stop = confirm(data.describe(), args.yes, settings.purge_confirm)
+            if stop is not None:
+                return stop
+            # The exact id shown: a prefix can't name another session by the time the user answers.
+            # (Counts are as of the question; the purge works them out again and deletes what's there.)
+            chosen = data.session_id
         return report(asyncio.run(run()))
     except purge.PurgeError as exc:
         print(f"liber purge: {exc}")
@@ -201,6 +216,42 @@ def run_purge(args: argparse.Namespace, settings: Settings) -> int:
     except Exception as exc:  # e.g. a damaged database. Only the type: a database error can quote content.
         print(f"liber purge: failed ({type(exc).__name__}); nothing more was deleted after it.")
         return 1
+
+
+SKIP_CONFIRM_HINT = (
+    "(To skip this question: add --yes for this run, or set LIBER_PURGE_CONFIRM=false to stop being asked.)"
+)
+
+
+def confirm(what: str, yes: bool, confirm_enabled: bool) -> int | None:
+    """Say what purge will delete and ask first (docs/decisions/0023).
+
+    Returns None to go ahead, or 1, the exit code for "nothing deleted": a script can tell a
+    purge that didn't happen from one that did. Not asked with `--yes` or
+    LIBER_PURGE_CONFIRM=false (`confirm_enabled` False). Without a terminal to answer in (a
+    script, a pipe) it stops rather than wait for an answer that can't come.
+    """
+    print(f"liber purge will delete {what}")
+    if yes or not confirm_enabled:
+        return None
+    if not stdin_is_terminal():
+        print("Nothing deleted: there's no terminal to answer in. Add --yes to delete without being asked.")
+        return 1
+    print(SKIP_CONFIRM_HINT)
+    try:
+        answer = input("Delete it? [y/N] ")
+    except (EOFError, KeyboardInterrupt):  # Ctrl-D or Ctrl-C: a no
+        print()
+        answer = ""
+    if answer.strip().lower() in ("y", "yes"):
+        return None
+    print("Nothing deleted.")
+    return 1
+
+
+def stdin_is_terminal() -> bool:
+    """Can someone answer? Not from a script or pipe; and on Windows, `pythonw` has no stdin at all."""
+    return sys.stdin is not None and sys.stdin.isatty()
 
 
 def report(outcome: purge.Outcome) -> int:

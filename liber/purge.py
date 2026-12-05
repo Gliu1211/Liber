@@ -4,7 +4,8 @@
     liber purge --session ID        one session (full id, or a unique prefix of 8+ characters)
     liber purge --vacuum            only vacuum: finish a session's purge whose vacuum couldn't run
 
-Without `--yes`, both only say what they would delete.
+Both say what they will delete and ask first (liber/cli.confirm); `--yes` or
+LIBER_PURGE_CONFIRM=false skips the question.
 
 What one session leaves behind and what it doesn't:
 - its rows in every per-session table go: requests, sessions, branches, chain_nodes, items,
@@ -95,7 +96,7 @@ def stored_files(settings: Settings) -> list[Path]:
 
 
 def describe_everything(settings: Settings) -> str:
-    """ "all of Liber's data in DIR: NAMES (SIZE)", for the dry run."""
+    """What a full purge deletes, "all of Liber's data in DIR: NAMES (SIZE)", for the question first."""
     files = stored_files(settings)
     size = sum(file_size(path) for path in files)
     names = ", ".join(path.name for path in files)

@@ -108,6 +108,9 @@ class Settings(BaseSettings):
     # §11: request/response bodies are recorded by default (needed for undo and evals) but can
     # be switched off. Usage numbers and latency are always recorded; they contain no content.
     record_bodies: bool = True
+    # `liber purge` asks "Delete it? [y/N]" before deleting anything (docs/decisions/0023). False:
+    # it deletes without asking, as `--yes` does for one run.
+    purge_confirm: bool = True
 
     # Long replies can stream for many minutes, so the read timeout (the longest silence we
     # tolerate between two chunks) is generous. Connecting should be quick.
