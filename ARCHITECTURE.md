@@ -222,7 +222,7 @@ A background asyncio task (same process in v1) that processes new items:
 - Bind to `127.0.0.1` only by default.
 - Never store or log credential headers.
 - Context often contains code and secrets: everything stays local; nothing is sent anywhere except the upstream provider the client already uses (and the summarizer model the user configures).
-- Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and the blobs of offloaded and summarized originals are always stored, because compaction and recall need them (owner, 2026-11-06, ADR 0013; ADR 0021). A `liber purge` command deletes all stored data, all of these included.
+- Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and the blobs of offloaded and summarized originals are always stored, because compaction and recall need them (owner, 2026-11-06, ADR 0013; ADR 0021). `liber purge` deletes all stored data, all of these included; `liber purge --session ID` deletes one session's, keeping only originals another session also has, then vacuums the database so the deleted text doesn't stay in free pages ([ADR 0023](docs/decisions/0023-liber-purge.md), Proposed). It runs only while the proxy is stopped.
 - Independently of recording, the running proxy keeps the latest decoded request of up to 8 recent conversations in memory (ADR 0007); nothing of it is written to disk.
 
 ---
@@ -300,6 +300,7 @@ liber/
     blobs.py          on-disk blob store
     recall.py         liber_recall: handles, transcripts, search, pages (D3, ADR 0021)
   mcp_server.py       `liber mcp`: the stdio MCP server for recall
+  purge.py            `liber purge`: delete all stored data, or one session's (ADR 0023)
   worker/
     tokens.py  summarize.py  topics.py
   dashboard/          Jinja templates + HTMX routes

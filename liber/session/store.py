@@ -399,6 +399,23 @@ class Store:
 
         return await asyncio.to_thread(run_checkpoint)
 
+    async def vacuum(self) -> None:
+        """Rebuild the database file without its free pages, then empty the write-ahead log.
+
+        For `liber purge` (docs/decisions/0023): deleted rows stay in free pages and in the log
+        until they're overwritten, so after deleting a session the file is rewritten without them.
+        Needs the database to itself: purge only runs while the proxy is stopped.
+        """
+
+        def run_vacuum() -> None:
+            # VACUUM can't run inside a transaction: autocommit, so none is opened.
+            with self.engine.connect() as connection:
+                connection = connection.execution_options(isolation_level="AUTOCOMMIT")
+                connection.exec_driver_sql("VACUUM")
+                connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        await asyncio.to_thread(run_vacuum)
+
     async def close(self) -> None:
         # The last connection to close also checkpoints and deletes the log (SQLite does this).
         await asyncio.to_thread(self.engine.dispose)

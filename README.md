@@ -288,8 +288,17 @@ are recorded in [docs/decisions/](docs/decisions/).
 - Credential headers are forwarded but never written to the database or logs (tested).
 - Request and response bodies (your conversations, which may include code and secrets) are
   stored locally in `~/.liber/liber.db` unless `LIBER_RECORD_BODIES=false`. Liber creates
-  `~/.liber` readable by you only (mode 700). Delete the database to remove everything (a
-  `liber purge` command is planned).
+  `~/.liber` readable by you only (mode 700).
+- `liber purge` deletes what Liber stored ([ADR 0023](docs/decisions/0023-liber-purge.md)): all
+  of it, or one session with `--session ID` (the id from `liber plan show` or the dashboard, or 8+
+  characters of it). Without `--yes` it only says what it would delete. Stop `liber serve` first.
+  It refuses while something answers on Liber's port, since a running proxy would record a chat
+  again.
+  - One session's purge deletes its requests, items, plan versions, summaries and token counts,
+    and its originals, except those another session also has (that session's recall needs
+    them). It then vacuums the database so the deleted text doesn't stay in free pages.
+  - Like any deleted file, the bytes may stay on the disk itself until the filesystem reuses the
+    space. A chat that is still in use is recorded again, as a new session, on its next request.
 - Content you choose to edit is kept locally even with body recording off: the originals of
   offloaded items and summarized ranges in `~/.liber/blobs/` (files mode 600, for undo and
   recall) and summary text in the plan versions. `liber mcp` only reads them, and gives them only
