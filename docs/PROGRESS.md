@@ -633,3 +633,40 @@ Template:
   - Other MCP tools (status, suggestions, plan edits) are out of ADR 0021's scope: a later ADR, once recall has data.
   - Confirm the ToolSearch merge on a real recorded chat (still open from ADR 0022).
 - Next step: owner merges #32 (ADR 0022), then this PR (stacked on it).
+
+## 2026-12-05 — `liber purge` built: everything, or one session (ADR 0023, Proposed)
+- Found while reviewing what's left: ARCHITECTURE.md §11 promised `liber purge`, and ADRs 0009, 0013, 0016 and 0017 named data it must delete. The README said "planned". It was never built.
+- Owner's choice (2026-12-05): purge everything, and also one session at a time ("works better for user freedom").
+- Done:
+  - **`liber/purge.py`:**
+    - `liber purge` deletes the database files (`liber.db` and its `-wal`, `-shm` and `-journal` files) and `blobs/`. Other files in the data directory are left alone.
+    - `liber purge --session ID` takes the full id or a unique prefix of 8+ characters. In one write transaction it deletes the session's rows in `requests`, `sessions`, `branches`, `chain_nodes`, `items`, `plan_versions` and `plans`, plus the worker's results for its exchanges on every branch, even if another session shares an exchange (they're caches).
+    - It also deletes its originals (blobs and `content_cache` rows), except content another session's items also have: a blob can't be rewritten, and that session's recall needs it.
+    - It then vacuums the database and truncates the write-ahead log (`Store.vacuum`).
+    - Both refuse while something answers on `LIBER_HOST:LIBER_PORT`. Without `--yes` they only say what they'd delete.
+  - **CLI:** `purge [--session ID] [--yes]` (`cli.run_purge`).
+  - **Docs:** ADR 0023, ARCHITECTURE.md §11 and §13, README privacy section.
+- Tests (`tests/test_purge.py`):
+  - a session's purge between two sessions sharing a reply: every per-session table emptied for it and kept for the other; its exchanges' cached results gone, the other's kept; its own blobs gone, the shared one kept;
+  - the deleted text not in the database files afterwards. The test turns SQLite's `secure_delete` off, since this build zeroes deleted rows by default and many don't. It was checked to fail without the vacuum;
+  - prefixes: unique, too short, unknown, ambiguous;
+  - the CLI: a dry run, everything (other files kept, then "Nothing to delete"), one session by prefix, refusing while a port is open, no database.
+- Review: independent reviewer run. No hard-rule violations. Fixed:
+  - Must-fix:
+    - a blob that couldn't be deleted (e.g. open on Windows) stopped the purge before the vacuum. Each blob is now tried on its own, the vacuum runs regardless, and what's left is reported with exit 1;
+    - `Store.vacuum` ignored `wal_checkpoint(TRUNCATE)`'s busy result. It now raises `VacuumIncomplete`, reported with exit 1, and `liber purge --vacuum` finishes it later;
+    - a full purge had no error handling. It now goes file by file and names what's left;
+    - requests tied to no session were silently left. The dry run now counts them, and the ADR and README say only a full purge removes them.
+  - Should-fix:
+    - a dry run no longer upgrades an older database's tables;
+    - errors print only their type, since a database error can quote content;
+    - `--port` for a proxy started on another port; the ADR says the port check is a courtesy, not a lock;
+    - `secure_delete` on for the delete transaction;
+    - empty blob directories pruned;
+    - wording ("original(s)", "all of Liber's data");
+    - tests: LIKE wildcards in a prefix, a forked session's branches, unattributed requests, a blob that can't be deleted (vacuum still runs), a vacuum held back by a reader, a partial full purge, `--vacuum`, batching past 500.
+- make check: pass
+- Open issues / proposed follow-ups (owner to decide):
+  - A dashboard "Delete session" button: the dashboard runs inside the proxy, which a purge needs stopped. It would need a different design, e.g. the proxy dropping the session from memory itself.
+  - Blobs orphaned by an interrupted write or purge are only removed by a full purge.
+- Next step: owner decides ADR 0023.
