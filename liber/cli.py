@@ -1,6 +1,6 @@
 """Command-line entry point: `liber serve` starts the proxy, `liber plan ...` edits plans,
-`liber mcp` serves the recall tool to an MCP client, `liber purge` deletes stored data
-(ARCHITECTURE.md §1, §4, §11; docs/decisions/0021, 0023).
+`liber mcp` serves recall and cross-chat consults to an MCP client, `liber name` makes a chat
+askable, `liber purge` deletes stored data (ARCHITECTURE.md §1, §4, §11; docs/decisions/0021, 0023, 0024).
 
 Kept separate from app.py so that building the app (tests) never starts a server.
 """
@@ -20,6 +20,7 @@ from liber.config import Settings
 from liber.plan import commands, suggest
 from liber.plan.policy import plan_policy
 from liber.plan.versions import PlanError
+from liber.session import names
 from liber.session.store import Store
 
 log = structlog.get_logger(__name__)
@@ -44,6 +45,12 @@ def main(argv: list[str] | None = None) -> None:
     commands.add_parser(
         "mcp", help="serve the liber_recall tool over stdio, for an MCP client (claude mcp add liber -- liber mcp)"
     )
+    naming = commands.add_parser(
+        "name", help="name a chat so other chats can ask it (liber_ask_chat), or --clear its name"
+    )
+    naming.add_argument("session", help="the session id, or 8+ characters of it (liber plan show lists them)")
+    naming.add_argument("name", nargs="?", help="a lowercase slug, e.g. japan-trip")
+    naming.add_argument("--clear", action="store_true", help="take the name away: the chat can't be asked any more")
     purging = commands.add_parser(
         "purge", help="delete Liber's stored data: everything, or one session (says what, then asks first)"
     )
@@ -59,6 +66,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(run_plan_command(args, settings))
     if args.command == "purge":
         raise SystemExit(run_purge(args, settings))
+    if args.command == "name":
+        raise SystemExit(run_name(args, settings))
     if args.command == "mcp":
         # Imported here, not at the top: the MCP SDK adds about half a second to every start, and
         # only this command uses it.
@@ -155,6 +164,35 @@ def run_plan_command(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     except Exception as exc:  # e.g. the database is locked by a long write, or damaged
         print(f"liber plan: failed ({type(exc).__name__}: {exc})")
+        return 1
+    return 0
+
+
+def run_name(args: argparse.Namespace, settings: Settings) -> int:
+    """`liber name <session> <name>` / `liber name <session> --clear` (docs/decisions/0024)."""
+    if args.clear == (args.name is not None):
+        print("liber name: give a name, or --clear (not both)")
+        return 1
+    if not settings.db_path.exists():
+        print(f"liber name: no Liber database at {settings.db_path} yet: run `liber serve` and use a chat first.")
+        return 1
+
+    async def run() -> str:
+        store = Store(settings.db_path)
+        try:
+            await store.create_tables()  # adds the name column to an older database
+            if args.clear:
+                session_id = await names.clear_name(store, args.session)
+                return f"Session {session_id[:16]} no longer has a name: other chats can't ask it."
+            session_id, name = await names.set_name(store, args.session, args.name)
+            return f"Session {session_id[:16]} is now named {name}: other chats can ask it with liber_ask_chat."
+        finally:
+            await store.close()
+
+    try:
+        print(asyncio.run(run()))
+    except names.ChatNameError as exc:
+        print(f"liber name: {exc}")
         return 1
     return 0
 

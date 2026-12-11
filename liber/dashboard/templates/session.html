@@ -1,6 +1,7 @@
 {% extends "base.html" %}
-{% block title %}Liber · {{ view.session_id[:12] }}{% endblock %}
+{% block title %}Liber · {{ chat_name or view.session_id[:12] }}{% endblock %}
 {% block body %}
-<h1>Session <span class="id">{{ view.session_id[:16] }}</span></h1>
+<h1>{% if chat_name %}<span class="chat-name">{{ chat_name }}</span> · {% endif %}Session <span class="id">{{ view.session_id[:16] }}</span></h1>
+<p class="muted">{% if chat_name %}Other chats can ask this one with liber_ask_chat. To stop that: <code>liber name {{ view.session_id[:16] }} --clear</code>{% else %}Not named, so other chats can't ask it. To let them: <code>liber name {{ view.session_id[:16] }} &lt;name&gt;</code>{% endif %}</p>
 {% include "_session.html" %}
 {% endblock %}

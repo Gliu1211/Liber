@@ -1,4 +1,5 @@
-"""The worker's connection to a model: token counts and structured replies (ARCHITECTURE.md §9, D9, D10).
+"""The worker's connection to a model: token counts and structured replies (ARCHITECTURE.md §9, D9, D10),
+and the consults `liber mcp` sends (`MessageSender`, docs/decisions/0024).
 
 The worker only needs two calls, so it talks to this small interface (`ModelClient`) instead of
 the SDK directly; tests pass a fake that never touches the network (hard rule 7).
@@ -51,6 +52,16 @@ class ModelClient(Protocol):
         ...
 
 
+class MessageSender(Protocol):
+    async def send(self, body: bytes, betas: tuple[str, ...]) -> dict[str, Any]:
+        """POST /v1/messages with exactly these bytes (and these betas); the reply as JSON.
+
+        For consults (liber/consult.py, docs/decisions/0024): the request is the target chat's own
+        render, so it goes as encoded, byte for byte, never re-serialized.
+        """
+        ...
+
+
 class AnthropicModelClient:
     def __init__(
         self,
@@ -77,6 +88,20 @@ class AnthropicModelClient:
 
     async def aclose(self) -> None:
         await self.sdk.close()
+
+    async def send(self, body: bytes, betas: tuple[str, ...]) -> dict[str, Any]:
+        """See MessageSender. With the worker's key (the SDK's own header), never a client's."""
+        headers = {"content-type": "application/json"}
+        if betas:
+            headers["anthropic-beta"] = ",".join(betas)
+        try:
+            reply = await self.sdk.post("/v1/messages", cast_to=object, content=body, options={"headers": headers})
+        except Exception as exc:
+            raise_if_unavailable(exc)
+            raise
+        if not isinstance(reply, dict):
+            raise ModelReplyRejected("the reply isn't a JSON object")
+        return reply
 
     async def structured(
         self, model: str, system: str, prompt: str, schema: dict[str, Any], max_tokens: int

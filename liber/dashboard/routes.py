@@ -41,7 +41,7 @@ from liber.dashboard import views
 from liber.plan import commands, suggest, versions
 from liber.plan.policy import PlanPolicy
 from liber.plan.versions import PlanError
-from liber.session.store import BranchRecord, ChainNode, RequestRecord, Store
+from liber.session.store import BranchRecord, ChainNode, RequestRecord, SessionRecord, Store
 
 HERE = Path(__file__).parent
 log = structlog.get_logger(__name__)
@@ -312,6 +312,7 @@ async def render_session(
         )
     )
     found = await suggestion_for(request, session_id)
+    record = await store.run(lambda db: db.get(SessionRecord, session_id))
     context = {
         "view": view,
         "rows": views.item_rows(view),
@@ -332,6 +333,7 @@ async def render_session(
         "message": message,
         "error": error,
         "worker_on": request.app.state.worker is not None,
+        "chat_name": record.name if record is not None else None,  # docs/decisions/0024
     }
     return page(request, template, context)
 

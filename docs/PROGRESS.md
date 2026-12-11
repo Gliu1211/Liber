@@ -692,3 +692,52 @@ Template:
 - Review: independent reviewer run. No must-fix. Done: the tests above; the exact session id kept from question to purge; exit code 1 for every "nothing deleted", recorded in the ADR; stale "dry run" wording.
 - make check: pass
 - Next step: owner decides ADR 0023.
+
+## 2026-12-11 — Cross-chat consults: `liber_ask_chat` (ADR 0024, Proposed)
+- Asked by the owner: let one chat ask another a question and get an answer built from that chat's own context. Why (owner): a chat overwrites itself, so a search can return superseded messages; the asker doesn't know what to search for; "does it fit?" needs reasoning, not lookup; and the asking chat stays clean. Search stays better for exact lookups.
+- Done:
+  - **Naming (the opt-in):**
+    - `liber name <session> <name>` / `--clear` (`session/names.py`, `cli.run_name`);
+    - unique lowercase slugs in `sessions.name`, with a unique index added to older databases by `add_missing_columns`;
+    - shown on the session list and the session page;
+    - a chat is addressed by its name or a unique prefix of one, never by its id. `purge.find_session` now uses the shared `names.find_session`.
+  - **`liber_list_chats`:** named chats, most recent first, with last use, model and the worker's topic labels. No content.
+  - **`liber_ask_chat(chat, question, from?)`** (`consult.py`):
+    - takes the chat's latest recorded request on its latest branch, plus the recorded reply if that turn completed, cut at the last clean turn boundary (never mid tool loop);
+    - adds the question as one labelled user message, quoted as data, with Liber's tags neutralized;
+    - renders it through `pipeline.what_to_send`, extracted from `prepare()` with no behaviour change, with the applied version;
+    - sets `tool_choice: none`, `max_tokens` (`LIBER_CONSULT_MAX_TOKENS`, 16,000), no `stream`, no `metadata`, and the model (`LIBER_CONSULT_MODEL` or the chat's own);
+    - refuses before sending if it's over the model's window;
+    - sends the encoded bytes with the worker's key (`AnthropicModelClient.send`), copying the chat's betas;
+    - wraps the answer with the chat, turn, usage and input cost. Nothing is written for the target.
+  - **`liber mcp`** serves the two tools alongside `liber_recall`. Tests can inject a fake sender.
+  - **Docs:** ADR 0024, ARCHITECTURE.md §11 (the new outbound call from `liber mcp`) and §13, README "Naming chats and asking one from another" and settings.
+- **Decisions (ADR 0024):**
+  - Content comes from recorded bodies, not items and blobs (items hold no content; blobs cover only edited items). With `LIBER_RECORD_BODIES=false`, a consult is a readable error.
+  - `tool_choice: none` over stripping tools. Checked against the API reference bundled with Claude Code: `none` is supported on current models, and a `tool_choice` change keeps the tools and system cache but invalidates the messages cache. Stripping tools would lose all of it.
+  - The worker's key, never a client's. The SDK (2.6) sends it as `authorization`.
+- Tests (`tests/test_consult.py`, 30; `tests/test_mcp_server.py` updated for three tools):
+  - naming: set, rename, clear, slugs, uniqueness, prefixes; unnamed chats neither listed nor askable; the CLI;
+  - list_chats without content;
+  - a consult byte-identical to the proxy's render (checked with `pipeline.prepare` on a copy of the database), plus one question, passing the validator;
+  - mid tool loop: the last clean turn;
+  - the target unchanged (rows and branch heads);
+  - a `tool_use` reply is an error and nothing runs;
+  - no worker key: an error, and nothing is sent;
+  - client credentials never used;
+  - injection can't change the system prompt or tools;
+  - unknown or ambiguous chats; an upstream failure; too large for the window; no recorded bodies; a model override;
+  - the dashboard shows names;
+  - in-process MCP calls, and `liber mcp` over stdio against a fake Messages API on localhost (the real client, offline).
+- make check: pass (678 tests; Tier 1 unchanged, baseline untouched)
+- Proposed follow-ups (owner to decide; see ADR 0024):
+  - routing between search and consult (search first, escalate when reasoning is needed or the search is stale);
+  - an OpenAI adapter;
+  - video/TikTok ingestion;
+  - project-level routing;
+  - chat cards (goal, constraints, state summary);
+  - a consult proposing edits to the target's plan;
+  - a Tier 2 eval comparing ask_chat with recall-style search on tasks where the plan changed mid-conversation;
+  - consultable content for named chats with `LIBER_RECORD_BODIES=false`.
+- Not done: the dashboard "keep as is" checkboxes. The owner's "Keep item as is" wasn't confirmed as a request.
+- Next step: owner decides ADR 0024.

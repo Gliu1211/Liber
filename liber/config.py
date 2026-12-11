@@ -167,6 +167,12 @@ class Settings(BaseSettings):
     recall_context_lines: int = Field(default=3, ge=0)
     recall_max_matches: int = Field(default=20, ge=1)
 
+    # Cross-chat consults (`liber_ask_chat`, docs/decisions/0024): the most an answer may use
+    # (thinking included), and a model for every consult instead of the target chat's own (None:
+    # the target's; another model forgoes its prompt cache and its thinking blocks).
+    consult_max_tokens: int = Field(default=16_000, gt=0)
+    consult_model: str | None = None
+
     log_level: str = "INFO"
 
     @property
