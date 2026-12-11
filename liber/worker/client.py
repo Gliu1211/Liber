@@ -57,7 +57,7 @@ class MessageSender(Protocol):
         """POST /v1/messages with exactly these bytes (and these betas); the reply as JSON.
 
         For consults (liber/consult.py, docs/decisions/0024): the request is the target chat's own
-        render, so it goes as encoded, byte for byte, never re-serialized.
+        render, so it goes as Liber encoded it, never re-serialized by the SDK.
         """
         ...
 

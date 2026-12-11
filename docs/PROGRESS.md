@@ -716,10 +716,10 @@ Template:
   - Content comes from recorded bodies, not items and blobs (items hold no content; blobs cover only edited items). With `LIBER_RECORD_BODIES=false`, a consult is a readable error.
   - `tool_choice: none` over stripping tools. Checked against the API reference bundled with Claude Code: `none` is supported on current models, and a `tool_choice` change keeps the tools and system cache but invalidates the messages cache. Stripping tools would lose all of it.
   - The worker's key, never a client's. The SDK (2.6) sends it as `authorization`.
-- Tests (`tests/test_consult.py`, 30; `tests/test_mcp_server.py` updated for three tools):
+- Tests (`tests/test_consult.py`, 57 after the review; `tests/test_mcp_server.py` updated for three tools):
   - naming: set, rename, clear, slugs, uniqueness, prefixes; unnamed chats neither listed nor askable; the CLI;
   - list_chats without content;
-  - a consult byte-identical to the proxy's render (checked with `pipeline.prepare` on a copy of the database), plus one question, passing the validator;
+  - a consult with the same system prompt, tools and messages as the proxy's render (checked with `pipeline.prepare` on a copy of the database), plus one question, passing the validator;
   - mid tool loop: the last clean turn;
   - the target unchanged (rows and branch heads);
   - a `tool_use` reply is an error and nothing runs;
@@ -729,7 +729,21 @@ Template:
   - unknown or ambiguous chats; an upstream failure; too large for the window; no recorded bodies; a model override;
   - the dashboard shows names;
   - in-process MCP calls, and `liber mcp` over stdio against a fake Messages API on localhost (the real client, offline).
-- make check: pass (678 tests; Tier 1 unchanged, baseline untouched)
+- Review: independent reviewer run. No hard-rule violations; the `prepare()` refactor confirmed behaviour-preserving. Fixed:
+  - Must-fix:
+    - `tool_choice` is set only when the chat has tools;
+    - `from` was shown outside the quoted question unfiltered. It must now be a plain name (letters, digits, spaces, `._-`, at most 40), or the call is a tool error, and `question_message` filters it too;
+    - missing tests: the boundary edge cases (`stop_sequence`, `max_tokens`, `refusal`, `pause_turn`, an error body, no reply, an empty completed reply, a first turn); a chat with no completed turn; `stream` and `metadata` dropped, and no tools; refusal, empty and cut-off answers; a streamed chat with signed thinking and a plan (stale thinking left out, the binding as the proxy sends it); an unedited (passthrough) chat; a forked chat; a render that fails the checks; an older database gaining the column and unique index; a race for one name; client credential headers in the stdio test.
+  - Should-fix:
+    - `liber mcp` migrates an older database before a consult tool call;
+    - the window check includes `max_tokens`;
+    - an enabled thinking budget is capped at 128,000;
+    - "byte for byte" reworded: the same JSON values in Liber's encoding;
+    - consult errors are logged by type only;
+    - stored times read as UTC;
+    - a unique-index race maps to the same readable error.
+  - Kept: prefix addressing (the owner's spec names "ambiguous prefix"; an exact name always wins), and the one query per chat in `named_chats` (fine at local scale).
+- make check: pass (705 tests; Tier 1 unchanged, baseline untouched)
 - Proposed follow-ups (owner to decide; see ADR 0024):
   - routing between search and consult (search first, escalate when reasoning is needed or the search is stale);
   - an OpenAI adapter;

@@ -88,14 +88,20 @@ Which key:
      the chat's applied version. Frozen blocks, pointer notes, stale thinking and the
      `drop_block` opt-in all come out as on the chat's own next request. The pending version
      isn't used, since a consult is no break point.
-     - System prompt, tools and messages are sent byte for byte as rendered (`MessageSender.send`
-       posts the encoded bytes).
+     - System prompt, tools and messages are the ones the proxy would send: the same JSON values,
+       in Liber's one encoding (`pipeline.encode_request`), posted as encoded (`MessageSender.send`).
+       When the proxy would pass the client's request through, it sends the client's own bytes;
+       the consult sends the same values in Liber's encoding. The API caches by content, not JSON
+       formatting, so this doesn't cost the cache.
      - The betas are the ones the chat's request carried, plus the binding beta when the render
        needs it.
      - A render that fails Liber's checks is a tool error.
    - **The consult's own fields:**
-     - `tool_choice: {"type": "none"}`;
-     - `max_tokens` from `LIBER_CONSULT_MAX_TOKENS` (default 16,000, thinking included);
+     - `tool_choice: {"type": "none"}` when the chat has tools. A chat without tools can't call
+       any, and `tool_choice` needs tools to go with it;
+     - `max_tokens` from `LIBER_CONSULT_MAX_TOKENS` (default 16,000, thinking included). For an
+       older model with a fixed thinking budget (`thinking.type: "enabled"`), the budget is added,
+       up to 128,000;
      - no `stream`;
      - no `metadata` (the client's account details; the worker's key isn't the client's account);
      - the target's model, unless `LIBER_CONSULT_MODEL` overrides it. Another model forgoes the
@@ -104,8 +110,13 @@ Which key:
      included, so a consult can't start another consult. A reply that contains `tool_use` anyway
      is a tool error, and nothing is run.
    - **Size.** Before sending, the input is estimated (the messages by Liber's item estimates,
-     plus the system prompt and tools at four characters a token). It's refused if that's over
-     the model's context window.
+     plus the system prompt and tools at four characters a token). It's refused if that plus
+     `max_tokens` is over the model's context window. A model Liber has no window for
+     (`policy.CONTEXT_WINDOWS`, e.g. an unlisted `LIBER_CONSULT_MODEL`) isn't checked; the API then
+     says itself if the request is too large.
+   - **`from`** is shown to the chat asked outside the quoted question, so it must be a plain name:
+     letters, digits, spaces, dots, underscores and hyphens, at most 40 characters. Anything else is
+     a tool error.
 4. **Sending.** `liber mcp` sends with the worker's key, so never from the proxy's request path
    (hard rule 4) and never with a client's credentials (hard rule 2). This is a new outbound call
    (§11): the same upstream the worker uses, with content the owner chose to make askable.
@@ -133,7 +144,10 @@ Which key:
   stays local, and the answer goes only to the asking client. Unnaming is one command.
 - **The latest reply comes from the recorded response,** reassembled by Liber. If the client echoes
   it slightly differently, the chat's own next request differs from the consult only in that
-  message: a cache miss there, nothing worse.
+  message: a cache miss there, nothing worse. If the client never received it (a session
+  interrupted mid-reply), the consult answers from a turn the chat itself never saw.
+- **An older database** gains `sessions.name` and its index from `liber serve`, `liber name`, or
+  the first consult tool call in `liber mcp`, whichever runs first.
 - **Recap side requests (ADR 0018).** If the chat's most recent request was Claude Code's "welcome
   back" recap and nothing came after it, that recap turn is the latest state. It's a short summary
   of the chat, so harmless.

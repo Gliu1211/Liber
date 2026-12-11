@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from liber.session.store import BranchRecord, RequestRecord, SessionRecord, Store
@@ -106,7 +107,10 @@ def set_name_now(db: Session, given: str, name: str) -> tuple[str, str]:
 
 async def set_name(store: Store, given: str, name: str) -> tuple[str, str]:
     """Name the session `given` (its id or an 8+ character prefix); returns (session id, name)."""
-    return await store.run(lambda db: set_name_now(db, given, name), immediate=True)
+    try:
+        return await store.run(lambda db: set_name_now(db, given, name), immediate=True)
+    except IntegrityError as exc:  # the unique index: another process took the name meanwhile
+        raise ChatNameError(f"{name.strip().lower()!r} was just taken by another session; choose another") from exc
 
 
 async def clear_name(store: Store, given: str) -> str:

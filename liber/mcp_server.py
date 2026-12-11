@@ -119,6 +119,9 @@ def build_server(settings: Settings, sender: MessageSender | None = None) -> Ser
         store = Store(settings.db_path) if settings.db_path.exists() else None
         client = None
         try:
+            if store is not None:
+                # A database from before chat names lacks the column: add it, as `liber serve` does.
+                await store.create_tables()
             if name == consult.LIST_TOOL:
                 return await consult.list_chats(store, settings.summary_model)
             chosen = sender
@@ -138,8 +141,9 @@ def build_server(settings: Settings, sender: MessageSender | None = None) -> Ser
                 limits,
                 settings.pricing,
             )
-        except Exception as exc:  # the arguments stay out of the log: the question can quote a chat
-            log.exception("consult_failed", tool=name)
+        except Exception as exc:
+            # Only the type: the question can quote a chat, and an SDK error can quote the request.
+            log.warning("consult_failed", tool=name, error=type(exc).__name__)
             return consult.Answer(f"{name} failed ({type(exc).__name__}); Liber's log has the details.", True)
         finally:
             if client is not None:

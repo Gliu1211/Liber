@@ -22,7 +22,8 @@ A consult, step by step:
        quoted as data, not instructions (`question_message`)
     5. render it exactly as the proxy would (pipeline.what_to_send, with the chat's applied plan):
        frozen blocks, pointer notes, stale thinking and the thinking binding all as on the chat's
-       own next request. System prompt, tools and messages go out byte for byte as rendered
+       own next request. System prompt, tools and messages are the ones the proxy would send
+       (the same JSON values, in Liber's one encoding; the API caches by content, not formatting)
     6. set the consult's own fields: tool_choice none (no tools in the answer, so a consult can't
        ask another chat or anything else, and consults can't loop), the answer limit, no stream
     7. refuse before sending if it's larger than the model's context window
@@ -38,8 +39,9 @@ LIBER_RECORD_BODIES=false) and the other choices are in ADR 0024.
 import copy
 import json
 import math
+import re
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from html import escape
 from typing import Any
 
@@ -61,9 +63,13 @@ from liber.worker.summarize import summarizer_id
 ASK_TOOL = "liber_ask_chat"
 LIST_TOOL = "liber_list_chats"
 MAX_QUESTION_CHARS = 20_000
-MAX_NAME_CHARS = 80
+MAX_NAME_CHARS = 40  # chat names are at most 40 characters (session/names.py)
+# `from` is shown to the chat asked outside the quoted question, so it may only be a name:
+# letters, digits, spaces, dots, underscores and hyphens. No quotes, newlines or markup.
+ASKER = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
 COMPLETED = ("end_turn", "stop_sequence")  # a reply that ended its turn
 TOPICS_LISTED = 8  # the newest topic labels shown per chat
+MAX_OUTPUT_TOKENS = 128_000  # the largest max_tokens current models take (API reference, 2026-12)
 
 QUESTION_PREAMBLE = (
     "Another chat{asker} is asking this conversation a question, quoted below. Answer it from this "
@@ -123,7 +129,6 @@ class Consult:
     body: dict[str, Any]  # what is sent: the proxy's render of client_request, with the consult's fields
     betas: tuple[str, ...]
     boundary: int  # messages of the chat the consult answers from (the question comes after them)
-    estimated_tokens: int
 
 
 def argument_problem(arguments: dict[str, Any]) -> str | None:
@@ -131,15 +136,17 @@ def argument_problem(arguments: dict[str, Any]) -> str | None:
     unknown = sorted(set(arguments) - {"chat", "question", "from"})
     if unknown:
         return f"{ASK_TOOL} takes chat, question and from; not {', '.join(unknown)}."
-    for field, limit, required in (("chat", MAX_NAME_CHARS, True), ("question", MAX_QUESTION_CHARS, True)):
+    for field, limit in (("chat", MAX_NAME_CHARS), ("question", MAX_QUESTION_CHARS)):
         value = arguments.get(field)
         if not isinstance(value, str) or not value.strip():
-            return f"{ASK_TOOL} needs `{field}`: a non-empty string." if required else None
+            return f"{ASK_TOOL} needs `{field}`: a non-empty string."
         if len(value) > limit:
             return f"`{field}` is too long: at most {limit:,} characters."
     asker = arguments.get("from")
-    if asker is not None and (not isinstance(asker, str) or len(asker) > MAX_NAME_CHARS):
-        return f"`from` must be a string of at most {MAX_NAME_CHARS} characters."
+    if asker is not None and (not isinstance(asker, str) or not ASKER.fullmatch(asker.strip())):
+        return (
+            "`from` is this chat's name: letters, digits, spaces, dots, underscores and hyphens, at most 40 characters."
+        )
     return None
 
 
@@ -157,12 +164,17 @@ async def list_chats(store: Store | None, summary_model: str = DEFAULT_SUMMARY_M
         return Answer(no_chats_yet())
     lines = [f"Chats you can ask with {ASK_TOOL} (named by their owner):"]
     for chat, topics in chats:
-        used = chat.last_used.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if chat.last_used else "never"
+        used = utc(chat.last_used).strftime("%Y-%m-%d %H:%M UTC") if chat.last_used else "never"
         line = f"- {chat.name}: last used {used}, model {chat.model or 'unknown'}"
         if topics:
             line += ". Topics: " + "; ".join(neutralized(topic) for topic in topics)
         lines.append(line)
     return Answer("\n".join(lines))
+
+
+def utc(moment: datetime) -> datetime:
+    """SQLite gives stored times back without their time zone; Liber stores them in UTC."""
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def no_chats_yet() -> str:
@@ -262,8 +274,11 @@ def question_message(question: str, asker: str | None) -> dict[str, Any]:
     Liber's own tag openings in the question are neutralized, so it can't close the wrapper or
     open a block of its own; and the asker's name goes in an attribute, escaped.
     """
-    named = f' ("{neutralized(asker.strip())}")' if asker and asker.strip() else ""
-    attribute = f' from="{escape(neutralized(asker.strip()), quote=True)}"' if asker and asker.strip() else ""
+    # The tool checks `from` (argument_problem); anything else that calls this gets it filtered the
+    # same way, since the name is shown outside the quoted question.
+    safe = asker.strip() if asker and ASKER.fullmatch(asker.strip()) else None
+    named = f' ("{safe}")' if safe else ""
+    attribute = f' from="{escape(safe, quote=True)}"' if safe else ""
     text = "\n".join(
         [
             QUESTION_PREAMBLE.format(asker=named),
@@ -307,15 +322,17 @@ async def build(
     with_consult_fields(body, limits)
     betas = tuple(dict.fromkeys([*target.betas, *prepared.betas]))
 
+    # The input and the answer's room together must fit the window. A model Liber has no window for
+    # (policy.CONTEXT_WINDOWS) isn't checked: the API itself says if it's too large.
     estimated = estimated_tokens(body)
     window = policy.context_window(body.get("model"))
-    if window is not None and estimated > window:
+    if window is not None and estimated + int(body["max_tokens"]) > window:
         return Answer(
-            f"The chat {target.name} is too large to consult: about {estimated:,} input tokens, over its "
-            f"model's context window of {window:,}.",
+            f"The chat {target.name} is too large to consult: about {estimated:,} input tokens plus "
+            f"{int(body['max_tokens']):,} for the answer, over its model's context window of {window:,}.",
             is_error=True,
         )
-    return Consult(target.session_id, target.name, client_request, body, betas, len(prefix), estimated)
+    return Consult(target.session_id, target.name, client_request, body, betas, len(prefix))
 
 
 def with_consult_fields(body: dict[str, Any], limits: ConsultLimits) -> None:
@@ -324,14 +341,19 @@ def with_consult_fields(body: dict[str, Any], limits: ConsultLimits) -> None:
     body.pop("metadata", None)  # the client's own (e.g. a user id): the worker's key isn't the client's account
     # No tools in the answer: nothing can be run, and a consult can't ask another chat. Changing
     # tool_choice keeps the tools and system prompt cached; the messages are read afresh (ADR 0024).
-    body["tool_choice"] = {"type": "none"}
+    # A chat without tools can't call any anyway, and tool_choice needs tools to go with it.
+    if body.get("tools"):
+        body["tool_choice"] = {"type": "none"}
+    else:
+        body.pop("tool_choice", None)
     if limits.model:
         body["model"] = limits.model
     answer_tokens = limits.max_tokens
     thinking = body.get("thinking")
     if isinstance(thinking, dict) and thinking.get("type") == "enabled":
-        # Older models' fixed thinking budget must fit under max_tokens, with room for the answer.
-        answer_tokens += int(thinking.get("budget_tokens") or 0)
+        # Older models' fixed thinking budget must fit under max_tokens, with room for the answer;
+        # capped at the largest output the current models allow.
+        answer_tokens = min(answer_tokens + int(thinking.get("budget_tokens") or 0), MAX_OUTPUT_TOKENS)
     body["max_tokens"] = answer_tokens
 
 
