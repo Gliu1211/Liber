@@ -40,7 +40,20 @@ from pathlib import Path
 from typing import Any, TypeVar, cast
 
 import structlog
-from sqlalchemy import Connection, DateTime, Table, Text, bindparam, create_engine, event, inspect, select, text, update
+from sqlalchemy import (
+    Connection,
+    DateTime,
+    Index,
+    Table,
+    Text,
+    bindparam,
+    create_engine,
+    event,
+    inspect,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
@@ -143,10 +156,16 @@ class SessionRecord(Base):
     """A conversation: every branch that grew from the same first message (D7)."""
 
     __tablename__ = "sessions"
+    # A unique index, not a column constraint: SQLite can't add a constraint to an existing table,
+    # but add_missing_columns creates missing indexes. Many NULLs are allowed: unnamed chats.
+    __table_args__ = (Index("ix_sessions_name", "name", unique=True),)
 
     id: Mapped[str] = mapped_column(primary_key=True)
     root_hash: Mapped[str]  # h_0 = H(system || up-front tools), D7 and ADRs 0018/0022
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The owner's name for the chat (session/names.py, docs/decisions/0024). Naming is the opt-in to
+    # being consulted by other chats; None: not askable. Unique (the index below); a lowercase slug.
+    name: Mapped[str | None] = mapped_column(Text)
     # When it was last used = the latest last_seen_at of its branches (kept there only, so a
     # request updates one row instead of two).
 

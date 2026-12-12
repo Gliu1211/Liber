@@ -210,20 +210,159 @@ def seed(settings: Settings) -> str:
     return asyncio.run(make())
 
 
-def test_without_yes_purge_only_says_what_it_would_delete(
-    settings: Settings, capsys: pytest.CaptureFixture[str]
+def answering(monkeypatch: pytest.MonkeyPatch, *answers: str) -> list[str]:
+    """A terminal where the user types `answers`, in order; returns the questions asked."""
+    asked: list[str] = []
+    replies = iter(answers)
+
+    def ask(question: str) -> str:
+        asked.append(question)
+        return next(replies)
+
+    monkeypatch.setattr(cli, "stdin_is_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", ask)
+    return asked
+
+
+def test_purge_says_what_it_will_delete_and_asks_first(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     session = seed(settings)
+    asked = answering(monkeypatch, "n", "", "no")
+
+    assert run_cli("--session", session) == 1  # 1: nothing deleted
+    out = capsys.readouterr().out
+    assert out.startswith(f"liber purge will delete session {session}:")
+    assert cli.SKIP_CONFIRM_HINT in out  # how to stop being asked
+    assert out.rstrip().endswith("Nothing deleted.")
+    assert run_cli() == 1  # Enter: the default is no
+    assert "liber purge will delete all of Liber's data" in capsys.readouterr().out
+    assert run_cli("--session", session[:8]) == 1
+
+    assert asked == ["Delete it? [y/N] "] * 3
+    assert settings.db_path.exists() and settings.blobs_dir.exists()
+    assert b"MARKER" in stored_bytes(settings)  # nothing was deleted
+
+
+@pytest.mark.parametrize("answer", ["y", "Y", " yes "])
+def test_answering_yes_deletes(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], answer: str
+) -> None:
+    session = seed(settings)
+    answering(monkeypatch, answer)
+
+    assert run_cli("--session", session) == 0
+    assert f"Deleted session {session}" in capsys.readouterr().out
+
+
+def test_ctrl_d_or_ctrl_c_is_a_no(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(settings)
+    monkeypatch.setattr(cli, "stdin_is_terminal", lambda: True)
+    for interruption in (EOFError, KeyboardInterrupt):
+
+        def interrupted(question: str, interruption: type[BaseException] = interruption) -> str:
+            raise interruption
+
+        monkeypatch.setattr("builtins.input", interrupted)
+        assert run_cli() == 1
+        assert capsys.readouterr().out.rstrip().endswith("Nothing deleted.")
+    assert settings.db_path.exists()
+
+
+def test_without_a_terminal_nothing_is_deleted_unless_yes(
+    settings: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = seed(settings)  # tests run without a terminal on stdin
+
+    assert run_cli("--session", session) == 1
+    out = capsys.readouterr().out
+    assert "Nothing deleted: there's no terminal to answer in. Add --yes" in out
+    assert settings.db_path.exists() and b"MARKER" in stored_bytes(settings)
+
+
+def test_the_question_can_be_turned_off(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = seed(settings)
+    asked = answering(monkeypatch)  # any question would fail: no answers are given
+    monkeypatch.setenv("LIBER_PURGE_CONFIRM", "false")
 
     assert run_cli("--session", session) == 0
     out = capsys.readouterr().out
-    assert out.startswith(f"Would delete session {session}:") and "Run again with --yes" in out
-    assert run_cli() == 0
-    out = capsys.readouterr().out
-    assert out.startswith("Would delete all of Liber's data") and "liber.db" in out and "blobs" in out
+    assert out.startswith(f"liber purge will delete session {session}:") and f"Deleted session {session}" in out
+    assert cli.SKIP_CONFIRM_HINT not in out and asked == []
 
+
+def test_answering_yes_to_a_full_purge_deletes_everything(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(settings)
+    answering(monkeypatch, "y")
+
+    assert run_cli() == 0
+    assert "Deleted all of Liber's data" in capsys.readouterr().out
+    assert not settings.db_path.exists() and not settings.blobs_dir.exists()
+
+
+def test_yes_skips_the_question_even_on_a_terminal(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = seed(settings)
+    asked = answering(monkeypatch)  # no answers: a question would fail the test
+
+    assert run_cli("--session", session, "--yes") == 0
+    assert asked == [] and f"Deleted session {session}" in capsys.readouterr().out
+
+
+def test_without_a_terminal_a_full_purge_deletes_nothing(
+    settings: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(settings)
+
+    assert run_cli() == 1
+    assert "Nothing deleted: there's no terminal to answer in" in capsys.readouterr().out
     assert settings.db_path.exists() and settings.blobs_dir.exists()
-    assert b"MARKER" in stored_bytes(settings)  # nothing was deleted
+
+
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        ("zzzzzzzz", "no session starts with"),
+        ("abc", "at least 8 characters"),
+        ("abcdef12", "more than one session starts with"),
+    ],
+)
+def test_a_bad_session_id_is_refused_before_any_question(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], given: str, says: str
+) -> None:
+    seed(settings)
+
+    async def two_alike() -> None:
+        store = Store(settings.db_path)
+        for session_id in ("abcdef1200000000", "abcdef1299999999"):
+            await store.run(
+                lambda db, i=session_id: db.add(SessionRecord(id=i, root_hash=i, created_at=datetime.now(UTC)))
+            )
+        await store.close()
+
+    asyncio.run(two_alike())
+    asked = answering(monkeypatch)
+
+    assert run_cli("--session", given) == 1
+    assert says in capsys.readouterr().out and asked == []
+
+
+def test_vacuum_never_asks(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed(settings)
+    assert run_cli("--vacuum") == 0  # no terminal: fine, nothing to confirm
+    asked = answering(monkeypatch)
+
+    assert run_cli("--vacuum") == 0
+    assert asked == [] and "Vacuumed the database" in capsys.readouterr().out
 
 
 def test_purge_everything_deletes_the_database_and_blobs_only(

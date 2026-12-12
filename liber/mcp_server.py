@@ -1,4 +1,5 @@
-"""`liber mcp`: an MCP server over stdio offering one read-only tool, `liber_recall` (docs/decisions/0021).
+"""`liber mcp`: an MCP server over stdio offering `liber_recall` (docs/decisions/0021) and the
+cross-chat consults `liber_list_chats` and `liber_ask_chat` (docs/decisions/0024).
 
 Why it exists: recall (D3) needs a tool the client knows, so the client runs the tool loop itself
 and nothing changes on the proxy's request path. Claude Code starts this as a subprocess:
@@ -26,12 +27,14 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 
+from liber import consult
 from liber.cache.blobs import BlobStore
 from liber.cache.recall import TOOL_DESCRIPTION, TOOL_INPUT_SCHEMA, Limits, Recalled, argument_problem, recall
 from liber.config import Settings
 from liber.log import configure_logging
 from liber.plan.apply import RECALL_TOOL as TOOL_NAME
 from liber.session.store import Store
+from liber.worker.client import AnthropicModelClient, MessageSender
 
 log = structlog.get_logger(__name__)
 
@@ -42,23 +45,46 @@ TOOL = types.Tool(
     input_schema=TOOL_INPUT_SCHEMA,
     annotations=types.ToolAnnotations(read_only_hint=True, open_world_hint=False),
 )
+LIST_CHATS = types.Tool(
+    name=consult.LIST_TOOL,
+    title="List the chats Liber can ask",
+    description=consult.LIST_DESCRIPTION,
+    input_schema=consult.LIST_INPUT_SCHEMA,
+    annotations=types.ToolAnnotations(read_only_hint=True, open_world_hint=False),
+)
+# Not read-only toward the world: it makes a paid model call. It changes nothing in Liber.
+ASK_CHAT = types.Tool(
+    name=consult.ASK_TOOL,
+    title="Ask another chat",
+    description=consult.ASK_DESCRIPTION,
+    input_schema=consult.ASK_INPUT_SCHEMA,
+    annotations=types.ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True),
+)
+TOOLS = [TOOL, LIST_CHATS, ASK_CHAT]
 
 
-def build_server(settings: Settings) -> Server[Any]:
-    """The MCP server for `settings`' data directory (tests connect to it in-process)."""
+def build_server(settings: Settings, sender: MessageSender | None = None) -> Server[Any]:
+    """The MCP server for `settings`' data directory (tests connect to it in-process).
+
+    `sender`: how consults reach the model. None: a client on the worker's key
+    (LIBER_WORKER_API_KEY), made per consult; without the key, `liber_ask_chat` says so.
+    """
     blobs = BlobStore(settings.blobs_dir)
     limits = Limits(settings.recall_page_tokens, settings.recall_context_lines, settings.recall_max_matches)
 
     async def list_tools(
         context: ServerRequestContext[Any], params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
-        return types.ListToolsResult(tools=[TOOL])
+        return types.ListToolsResult(tools=TOOLS)
 
     async def call_tool(
         context: ServerRequestContext[Any], params: types.CallToolRequestParams
     ) -> types.CallToolResult:
+        if params.name in (consult.LIST_TOOL, consult.ASK_TOOL):
+            return answer(await consulting(params.name, params.arguments or {}))
         if params.name != TOOL_NAME:
-            return result(Recalled(f"Liber has no tool {params.name!r}; its one tool is {TOOL_NAME}.", True))
+            known = ", ".join(tool.name for tool in TOOLS)
+            return result(Recalled(f"Liber has no tool {params.name!r}; its tools are {known}.", True))
         arguments = params.arguments or {}
         problem = argument_problem(arguments)
         if problem is not None:
@@ -82,11 +108,58 @@ def build_server(settings: Settings) -> Server[Any]:
                 await store.close()
         return result(recalled)
 
+    async def consulting(name: str, arguments: dict[str, Any]) -> consult.Answer:
+        """liber_list_chats or liber_ask_chat. The database is opened per call, only if it exists."""
+        if name == consult.ASK_TOOL:
+            problem = consult.argument_problem(arguments)
+            if problem is not None:
+                return consult.Answer(problem, is_error=True)
+        elif arguments:
+            return consult.Answer(f"{consult.LIST_TOOL} takes no arguments.", is_error=True)
+        store = Store(settings.db_path) if settings.db_path.exists() else None
+        client = None
+        try:
+            if store is not None:
+                # A database from before chat names lacks the column: add it, as `liber serve` does.
+                await store.create_tables()
+            if name == consult.LIST_TOOL:
+                return await consult.list_chats(store, settings.summary_model)
+            chosen = sender
+            if chosen is None and settings.worker_api_key is not None:
+                # The worker's key, never a client's (hard rule 2): this process has no client.
+                client = AnthropicModelClient(
+                    settings.worker_api_key.get_secret_value(), settings.upstream_base_url, timeout_seconds=600.0
+                )
+                chosen = client
+            limits = consult.ConsultLimits(settings.consult_max_tokens, settings.consult_model)
+            return await consult.ask_chat(
+                store,
+                chosen,
+                arguments["chat"],
+                arguments["question"],
+                arguments.get("from"),
+                limits,
+                settings.pricing,
+            )
+        except Exception as exc:
+            # Only the type: the question can quote a chat, and an SDK error can quote the request.
+            log.warning("consult_failed", tool=name, error=type(exc).__name__)
+            return consult.Answer(f"{name} failed ({type(exc).__name__}); Liber's log has the details.", True)
+        finally:
+            if client is not None:
+                await client.aclose()
+            if store is not None:
+                await store.close()
+
     return Server("liber", version=version("liber"), on_list_tools=list_tools, on_call_tool=call_tool)
 
 
 def result(recalled: Recalled) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(text=recalled.text)], is_error=recalled.is_error)
+
+
+def answer(given: consult.Answer) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(text=given.text)], is_error=given.is_error)
 
 
 def run(settings: Settings) -> None:

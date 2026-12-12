@@ -222,6 +222,7 @@ A background asyncio task (same process in v1) that processes new items:
 - Bind to `127.0.0.1` only by default.
 - Never store or log credential headers.
 - Context often contains code and secrets: everything stays local; nothing is sent anywhere except the upstream provider the client already uses (and the summarizer model the user configures).
+- **Cross-chat consults** ([ADR 0024](docs/decisions/0024-cross-chat-consults.md), Proposed) add one outbound call, from `liber mcp`, never from the proxy's request path. `liber_ask_chat` sends a named chat's own rendered context plus another chat's question to the same upstream, with the worker's key (`LIBER_WORKER_API_KEY`), never a client's. Only chats the owner has named (`liber name`) can be asked; the answer goes only to the MCP client that asked, and nothing is written to the chat asked.
 - Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and the blobs of offloaded and summarized originals are always stored, because compaction and recall need them (owner, 2026-11-06, ADR 0013; ADR 0021). `liber purge` deletes all stored data, all of these included; `liber purge --session ID` deletes one session's, keeping only originals another session also has, then vacuums the database so the deleted text doesn't stay in free pages ([ADR 0023](docs/decisions/0023-liber-purge.md), Proposed). It runs only while the proxy is stopped.
 - Independently of recording, the running proxy keeps the latest decoded request of up to 8 recent conversations in memory (ADR 0007); nothing of it is written to disk.
 
@@ -289,6 +290,7 @@ liber/
   session/
     chain.py          canonicalization + hash chain (D7)
     store.py          DB access
+    names.py          chat names: the opt-in to being consulted (ADR 0024)
   plan/
     apply.py          render plan onto items, frozen blocks (D8)
     versions.py       immutable plan versions, pending vs applied, undo (§4)
@@ -299,7 +301,8 @@ liber/
     content.py        content-addressed cache
     blobs.py          on-disk blob store
     recall.py         liber_recall: handles, transcripts, search, pages (D3, ADR 0021)
-  mcp_server.py       `liber mcp`: the stdio MCP server for recall
+  mcp_server.py       `liber mcp`: the stdio MCP server for recall and consults
+  consult.py          liber_list_chats / liber_ask_chat: one chat asks another (ADR 0024)
   purge.py            `liber purge`: delete all stored data, or one session's (ADR 0023)
   worker/
     tokens.py  summarize.py  topics.py

@@ -45,7 +45,7 @@ async def test_tools_list_and_call(settings: Settings) -> None:
         listed = await client.list_tools()
         result = await client.call_tool("liber_recall", {"handle": digest[:12], "search": "workers"})
 
-    assert [tool.name for tool in listed.tools] == ["liber_recall"]
+    assert [tool.name for tool in listed.tools] == ["liber_recall", "liber_list_chats", "liber_ask_chat"]
     assert not result.is_error
     [content] = result.content
     assert content.type == "text" and "2: workers = 4" in content.text
@@ -133,7 +133,7 @@ async def test_liber_mcp_serves_over_stdio(settings: Settings) -> None:
         listed = await client.list_tools()
         result = await client.call_tool("liber_recall", {"handle": digest[:12]})
 
-    assert [tool.name for tool in listed.tools] == ["liber_recall"]
+    assert [tool.name for tool in listed.tools] == ["liber_recall", "liber_list_chats", "liber_ask_chat"]
     assert "served over stdio" in result.content[0].text  # type: ignore[union-attr]
 
 

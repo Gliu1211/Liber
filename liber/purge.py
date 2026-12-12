@@ -4,7 +4,8 @@
     liber purge --session ID        one session (full id, or a unique prefix of 8+ characters)
     liber purge --vacuum            only vacuum: finish a session's purge whose vacuum couldn't run
 
-Without `--yes`, both only say what they would delete.
+Both say what they will delete and ask first (liber/cli.confirm); `--yes` or
+LIBER_PURGE_CONFIRM=false skips the question.
 
 What one session leaves behind and what it doesn't:
 - its rows in every per-session table go: requests, sessions, branches, chain_nodes, items,
@@ -34,6 +35,7 @@ from sqlalchemy.orm import Session
 from liber.cache import exchanges
 from liber.cache.blobs import HASH, BlobStore
 from liber.config import Settings
+from liber.session import names
 from liber.session.store import (
     BranchRecord,
     ChainNode,
@@ -50,7 +52,6 @@ from liber.session.store import (
 )
 
 DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")  # liber.db and SQLite's files beside it
-SHORTEST_PREFIX = 8  # a session id prefix shorter than this is too easy to get wrong
 BATCH = 500  # values per IN (...): SQLite limits the parameters of one statement
 
 
@@ -95,7 +96,7 @@ def stored_files(settings: Settings) -> list[Path]:
 
 
 def describe_everything(settings: Settings) -> str:
-    """ "all of Liber's data in DIR: NAMES (SIZE)", for the dry run."""
+    """What a full purge deletes, "all of Liber's data in DIR: NAMES (SIZE)", for the question first."""
     files = stored_files(settings)
     size = sum(file_size(path) for path in files)
     names = ", ".join(path.name for path in files)
@@ -169,18 +170,11 @@ class SessionData:
 
 
 def find_session(db: Session, given: str) -> str:
-    """The session `given` names: its full id, or a prefix only one session has."""
-    if db.get(SessionRecord, given) is not None:
-        return given
-    if len(given) < SHORTEST_PREFIX:
-        raise PurgeError(f"no session {given!r} (give the full id, or at least {SHORTEST_PREFIX} characters of it)")
-    pattern = given.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    found = list(db.scalars(select(SessionRecord.id).where(SessionRecord.id.like(pattern, escape="\\")).limit(2)))
-    if not found:
-        raise PurgeError(f"no session starts with {given!r}")
-    if len(found) > 1:
-        raise PurgeError(f"more than one session starts with {given!r}: give more of the id")
-    return found[0]
+    """The session `given` names: its full id, or a prefix only one session has (session/names.py)."""
+    try:
+        return names.find_session(db, given)
+    except names.ChatNameError as exc:
+        raise PurgeError(str(exc)) from exc
 
 
 def session_data(db: Session, session_id: str) -> SessionData:

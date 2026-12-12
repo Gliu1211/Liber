@@ -58,8 +58,8 @@ write-ahead log until those are overwritten.
      so the deleted text doesn't stay in free pages. The vacuum runs even if a blob file couldn't
      be deleted.
    - **Not included:** requests Liber never tied to a session, because it couldn't read or
-     identify them. They can hold conversation text, but nothing says whose. The dry run counts
-     them, and only `liber purge` (everything) removes them.
+     identify them. They can hold conversation text, but nothing says whose. Purge counts them
+     before asking, and only `liber purge` (everything) removes them.
    - **A partial purge says so.** Once the rows are committed the session can't be named again,
      so anything left undone is reported, with exit code 1: a blob file another program has open
      (Windows), or a vacuum another connection held back (SQLite reports that rather than
@@ -72,9 +72,21 @@ write-ahead log until those are overwritten.
      writers out, and the vacuum reports if another connection held it back.
    - `liber mcp` only reads, one call at a time. A call in progress makes the vacuum wait up to
      5 seconds.
-4. **A dry run first.** Without `--yes`, purge says what it would delete (sessions, requests,
-   items, plan versions, cached results and blobs, plus shared blobs it would keep) and deletes
-   nothing. A dry run only reads: it doesn't upgrade an older database's tables.
+4. **It asks first** (owner, 2026-12-05; this replaced a dry run without `--yes`).
+   - Purge says what it will delete (sessions, requests, items, plan versions, cached results and
+     blobs, plus shared blobs it keeps) and asks "Delete it? [y/N]". Anything but `y` or `yes`
+     deletes nothing; so does Ctrl-D or Ctrl-C.
+   - The question comes with how to turn it off: `--yes` skips it for one run, and
+     `LIBER_PURGE_CONFIRM=false` stops it being asked at all. Purge then deletes straight after
+     saying what.
+   - Without a terminal to answer in (a script, a pipe), it deletes nothing unless given `--yes`.
+     It doesn't wait for an answer that can't come.
+   - Every "nothing deleted" ends with exit code 1, so a script can tell a purge that didn't
+     happen from one that did. Before this change, running without `--yes` exited with 0.
+   - The purge deletes the session that was shown, by its exact id. The counts are as of the
+     question; the purge works them out again inside its write lock and deletes what's there then.
+   - Working out what to say only reads: an older database's tables are upgraded only once the
+     user has said yes.
 5. **Everything is deleted file by file.** Each file is tried even if one fails, and what's left is
    named, with exit code 1.
 6. **Not deleted:** anything outside the data directory, such as logs written by whatever runs

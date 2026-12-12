@@ -180,6 +180,47 @@ so they keep their cached bytes. Liber keeps the originals of offloaded items an
 ranges in `~/.liber/blobs/` from the first request that uses the version, whatever
 `LIBER_RECORD_BODIES` says.
 
+### Naming chats and asking one from another
+
+One chat can ask another a question and get an answer built from that chat's own context
+([ADR 0024](docs/decisions/0024-cross-chat-consults.md)). For example, a chat that pulled four
+places out of a video asks the trip chat "do these 4 places fit the schedule?". The trip chat
+answers from its plan as it stands now: its latest changes, its constraints and its reasoning.
+A search of its history could return a plan it has since changed.
+
+A chat can be asked only once you name it. Naming is the opt-in:
+
+```bash
+liber name 7ac45c60 japan-trip        # the session id from the dashboard or `liber plan show`, or 8+ characters of it
+```
+
+```bash
+liber name 7ac45c60 --clear           # it can't be asked any more
+```
+
+With `claude mcp add liber -- liber mcp` set up (as for recall), the model in any chat has two more
+tools:
+- `liber_list_chats` lists the named chats: when each was last used, its model and its topics. No
+  conversation content.
+- `liber_ask_chat(chat, question, from?)` asks one.
+
+How a consult works:
+- **What's sent.** Liber sends the named chat's conversation, as Liber would send its next request
+  (with its plan applied), plus the question as a final message. It cuts the conversation at the
+  last completed turn, never inside a tool loop. The question is labelled as coming from another
+  chat and quoted as data, not instructions.
+- **No tools.** The answer can't use tools (`tool_choice: none`), so a consult can't start
+  another.
+- **The answer** comes back quoted, with which turn it answered from, its token usage and the
+  input cost.
+- **Nothing changes in the chat asked.**
+- **What it needs:**
+  - `LIBER_WORKER_API_KEY` where `liber mcp` runs. Liber never uses your client's credentials.
+  - `LIBER_RECORD_BODIES` on (the default), since the conversation is rebuilt from what Liber
+    recorded.
+- **Cost.** The chat's system prompt and tools are read from the prompt cache, but its
+  conversation is paid again, so a consult costs about one request to that chat.
+
 ## Configuration
 
 Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`).
@@ -191,6 +232,7 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_UPSTREAM_BASE_URL` | `https://api.anthropic.com` | Where requests are forwarded. |
 | `LIBER_DATA_DIR` | `~/.liber` | Holds `liber.db` and `blobs/` (the originals of offloaded and summarized content). |
 | `LIBER_RECORD_BODIES` | `true` | Store request/response bodies. Usage and latency are always stored. |
+| `LIBER_PURGE_CONFIRM` | `true` | `liber purge` asks "Delete it? [y/N]" before deleting. `false`: it deletes without asking (`--yes` does that for one run). |
 | `LIBER_UPSTREAM_READ_TIMEOUT` | `600` | Longest silence (seconds) tolerated while streaming. |
 | `LIBER_IDLE_APPLY_SECONDS` | `300` | After this long idle, a pending plan version takes effect at the next new turn (§6). Matches the 5-minute prompt cache; use `3600` if your client uses the 1-hour cache. |
 | `LIBER_CONTEXT_THRESHOLDS` | 0.7 for 200k windows, 0.2 for 1M windows | Per model (JSON, model id prefix → share of the context window): past it, a chat is marked in the dashboard and, with auto-apply, compacted ([ADR 0020](docs/decisions/0020-suggested-plans.md)). Replaces the whole table. |
@@ -200,13 +242,15 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_SUGGEST_MIN_SAVING_TOKENS` | `10000` | A plan is suggested only if it saves at least this many tokens per request… |
 | `LIBER_SUGGEST_MIN_SAVING_SHARE` | `0.1` | …and at least this share of the latest request's size. |
 | `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok). Replaces the whole default table. |
-| `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts). Unset: the worker is off and plans can't summarize. Never stored or logged. |
+| `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts) and for consults (`liber_ask_chat`). Unset: the worker is off, plans can't summarize and chats can't be asked. Never stored or logged. |
 | `LIBER_SUMMARY_MODEL` | `claude-haiku-5-5` | The model that writes summaries and topic labels. |
 | `LIBER_CARRY_FORWARD_REASONING` | `false` | Experiment (ADR 0004 A5): add "earlier decisions and why" notes, from the summarized turns' thinking text, to each summary. |
 | `LIBER_RECALL_HINTS` | `false` | New plan versions name the `liber_recall` tool in pointer notes and summary blocks ([ADR 0021](docs/decisions/0021-recall-through-mcp.md)). Turn it on once `claude mcp add liber -- liber mcp` is set up. |
 | `LIBER_RECALL_PAGE_TOKENS` | `4000` | `liber_recall` returns content in pages of about this many tokens. |
 | `LIBER_RECALL_CONTEXT_LINES` | `3` | With a search, lines shown before and after each matching line. |
 | `LIBER_RECALL_MAX_MATCHES` | `20` | With a search, at most this many matching lines per call. |
+| `LIBER_CONSULT_MAX_TOKENS` | `16000` | The most a `liber_ask_chat` answer may use, thinking included ([ADR 0024](docs/decisions/0024-cross-chat-consults.md)). |
+| `LIBER_CONSULT_MODEL` | unset | A model for every consult instead of the chat's own. The chat's own keeps its prompt cache and thinking blocks. |
 | `LIBER_WAL_CHECKPOINT_SECONDS` | `1.0` | How often a background task copies SQLite's write-ahead log into `liber.db`. Requests never do it ([ADR 0008](docs/decisions/0008-wal-checkpoints-in-the-background.md)). |
 | `LIBER_LOG_LEVEL` | `INFO` | Log level. |
 
@@ -291,14 +335,16 @@ are recorded in [docs/decisions/](docs/decisions/).
   `~/.liber` readable by you only (mode 700).
 - `liber purge` deletes what Liber stored ([ADR 0023](docs/decisions/0023-liber-purge.md)): all
   of it, or one session with `--session ID` (the id from `liber plan show` or the dashboard, or 8+
-  characters of it). Without `--yes` it only says what it would delete. Stop `liber serve` first.
+  characters of it). It says what it will delete and asks "Delete it? [y/N]" first; `--yes` skips
+  the question for one run, and `LIBER_PURGE_CONFIRM=false` stops it being asked. Without a
+  terminal to answer in (a script), it deletes nothing unless given `--yes`. Stop `liber serve` first.
   It refuses while something answers on Liber's port, since a running proxy would record a chat
   again.
   - One session's purge deletes its requests, items, plan versions, summaries and token counts,
     and its originals, except those another session also has (that session's recall needs
     them). It then vacuums the database so the deleted text doesn't stay in free pages.
   - Requests Liber never tied to a session (it couldn't read or identify them) aren't part of
-    any session: the dry run counts them, and only a full `liber purge` removes them.
+    any session: purge counts them before asking, and only a full `liber purge` removes them.
   - If a file can't be deleted (on Windows, one another program has open), purge says what's
     left and exits with 1. `liber purge --vacuum` finishes a vacuum that was held back.
   - Like any deleted file, the bytes may stay on the disk itself until the filesystem reuses the

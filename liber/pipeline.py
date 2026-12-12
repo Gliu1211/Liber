@@ -136,27 +136,13 @@ async def prepare(
         pending_now = policy.pending_takes_effect(
             state, messages, plan_policy, identity.idle_seconds, prepared.context_share, request.get("model")
         )
-        chosen, rendered, prepared.violations = render_with_plan(
+        decided = what_to_send(
             parsed, policy.candidates(state, messages, parsed.chain_hashes, pending_now), reference, prepared
         )
-        prepared.rendered = rendered
+        if decided is None:
+            return finish(prepared, started, raw_body, edited_session)  # "fallback": prepared says why
+        chosen, rendered, to_send = decided
         used = chosen.version
-        if used.number:
-            prepared.plan_version, prepared.plan = used.number, used.plan
-
-        if prepared.violations:
-            return finish(prepared, started, raw_body, edited_session)  # "fallback": the violations say why
-        untouched = used.plan.is_empty and chosen.stale_thinking_before == 0
-        if untouched and rendered != reference:
-            prepared.error = "round trip changed the request under an empty plan (a parse/render bug)"
-            return finish(prepared, started, raw_body, edited_session)
-
-        # An edited request keeps its thinking valid, or goes out unedited (plan/thinking.py).
-        to_send: dict[str, Any] | None = None
-        if rendered != reference:
-            binding = thinking.bind_thinking(rendered)
-            to_send, prepared.betas = binding.request, binding.betas
-            prepared.edit_skipped = binding.reason or prepared.edit_skipped
 
         # A pending version takes effect once a request goes out as it renders it (an undo back to
         # the empty plan included); not when its edit couldn't be sent. Written before the body is
@@ -182,6 +168,39 @@ async def prepare(
         prepared.outcome, prepared.body, prepared.betas = "fallback", raw_body, ()
         prepared.error = describe_failure(exc)
     return finish(prepared, started, raw_body, edited_session)
+
+
+def what_to_send(
+    parsed: ParsedRequest, candidates: list[policy.Candidate], reference: Any, prepared: Prepared
+) -> tuple[policy.Candidate, dict[str, Any], dict[str, Any] | None] | None:
+    """§3 steps 4-5 for a parsed request: render with the first version that works, validate, and
+    keep thinking valid. Writes nothing; the proxy (`prepare`) and consults (consult.py, ADR 0024)
+    share it, so a consult is exactly what the proxy would send.
+
+    Returns (the version used, its render, the edited request to send or None to send the
+    client's own). None instead: the request must fall back; `prepared.violations` or
+    `prepared.error` says why. `prepared` also gets the version, the render, the betas and
+    `edit_skipped`.
+    """
+    chosen, rendered, prepared.violations = render_with_plan(parsed, candidates, reference, prepared)
+    prepared.rendered = rendered
+    used = chosen.version
+    if used.number:
+        prepared.plan_version, prepared.plan = used.number, used.plan
+    if prepared.violations:
+        return None
+    untouched = used.plan.is_empty and chosen.stale_thinking_before == 0
+    if untouched and rendered != reference:
+        prepared.error = "round trip changed the request under an empty plan (a parse/render bug)"
+        return None
+
+    # An edited request keeps its thinking valid, or goes out unedited (plan/thinking.py).
+    to_send: dict[str, Any] | None = None
+    if rendered != reference:
+        binding = thinking.bind_thinking(rendered)
+        to_send, prepared.betas = binding.request, binding.betas
+        prepared.edit_skipped = binding.reason or prepared.edit_skipped
+    return chosen, rendered, to_send
 
 
 def finish(prepared: Prepared, started: float, raw_body: bytes, edited_session: bool) -> Prepared:

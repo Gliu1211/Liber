@@ -14,7 +14,7 @@
 {% for session in sessions %}
 {% set state = states[session.id] %}
 <tr>
-  <td><a class="id" href="/liber/sessions/{{ session.id }}">{{ session.id[:16] }}</a></td>
+  <td>{% if session.name %}<a class="chat-name" href="/liber/sessions/{{ session.id }}">{{ session.name }}</a><br><span class="id muted">{{ session.id[:16] }}</span>{% else %}<a class="id" href="/liber/sessions/{{ session.id }}">{{ session.id[:16] }}</a>{% endif %}</td>
   <td>{{ session.created_at.strftime("%Y-%m-%d %H:%M") }}</td>
   <td class="context">{% set meter = meters[session.id] %}{% include "_context_line.html" %}
   {% set found = suggested.get(session.id) %}{% if found %}<div class="suggested"><a href="/liber/sessions/{{ session.id }}">plan suggested</a>: saves ~{{ compact(found.saving) }} tokens per request</div>{% endif %}</td>

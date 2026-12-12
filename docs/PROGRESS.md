@@ -670,3 +670,88 @@ Template:
   - A dashboard "Delete session" button: the dashboard runs inside the proxy, which a purge needs stopped. It would need a different design, e.g. the proxy dropping the session from memory itself.
   - Blobs orphaned by an interrupted write or purge are only removed by a full purge.
 - Next step: owner decides ADR 0023.
+
+## 2026-12-05 — `liber purge` asks before deleting (ADR 0023 amended, still Proposed)
+- Asked by the owner: a confirmation before purging, with a message on how to turn it off.
+- Done:
+  - `liber purge` and `liber purge --session ID` say what they will delete, then ask "Delete it? [y/N]" (`cli.confirm`). Anything but `y`/`yes` deletes nothing, and so do Ctrl-D and Ctrl-C.
+  - With the question comes how to stop it: "(To skip this question: add --yes for this run, or set LIBER_PURGE_CONFIRM=false to stop being asked.)"
+  - `--yes` skips it for one run. The new setting `LIBER_PURGE_CONFIRM` (default `true`) turns it off.
+  - With no terminal on stdin (a script, a pipe), nothing is deleted without `--yes`; it doesn't hang waiting for an answer.
+  - This replaces the earlier dry run without `--yes`. `--vacuum` deletes nothing, so it doesn't ask.
+  - **A change for scripts:** every "nothing deleted" (a no, Ctrl-C, no terminal) now exits with 1. Running without `--yes` used to exit 0 after the dry run.
+  - The purge deletes the session shown in the question, by its exact id, so a prefix can't name another session by the time the user answers.
+  - README (purge paragraph and settings table) and ADR 0023 decision 4 updated.
+- Tests:
+  - the question and its hint; no, Enter, `y`/`Y`/` yes `; Ctrl-D/Ctrl-C;
+  - no terminal, for one session and for everything;
+  - `LIBER_PURGE_CONFIRM=false` deleting without asking, and `--yes` on a terminal;
+  - a full purge answered yes;
+  - a bad session id refused before any question;
+  - `--vacuum` never asking.
+- Review: independent reviewer run. No must-fix. Done: the tests above; the exact session id kept from question to purge; exit code 1 for every "nothing deleted", recorded in the ADR; stale "dry run" wording.
+- make check: pass
+- Next step: owner decides ADR 0023.
+
+## 2026-12-11 — Cross-chat consults: `liber_ask_chat` (ADR 0024, Proposed)
+- Asked by the owner: let one chat ask another a question and get an answer built from that chat's own context. Why (owner): a chat overwrites itself, so a search can return superseded messages; the asker doesn't know what to search for; "does it fit?" needs reasoning, not lookup; and the asking chat stays clean. Search stays better for exact lookups.
+- Done:
+  - **Naming (the opt-in):**
+    - `liber name <session> <name>` / `--clear` (`session/names.py`, `cli.run_name`);
+    - unique lowercase slugs in `sessions.name`, with a unique index added to older databases by `add_missing_columns`;
+    - shown on the session list and the session page;
+    - a chat is addressed by its name or a unique prefix of one, never by its id. `purge.find_session` now uses the shared `names.find_session`.
+  - **`liber_list_chats`:** named chats, most recent first, with last use, model and the worker's topic labels. No content.
+  - **`liber_ask_chat(chat, question, from?)`** (`consult.py`):
+    - takes the chat's latest recorded request on its latest branch, plus the recorded reply if that turn completed, cut at the last clean turn boundary (never mid tool loop);
+    - adds the question as one labelled user message, quoted as data, with Liber's tags neutralized;
+    - renders it through `pipeline.what_to_send`, extracted from `prepare()` with no behaviour change, with the applied version;
+    - sets `tool_choice: none`, `max_tokens` (`LIBER_CONSULT_MAX_TOKENS`, 16,000), no `stream`, no `metadata`, and the model (`LIBER_CONSULT_MODEL` or the chat's own);
+    - refuses before sending if it's over the model's window;
+    - sends the encoded bytes with the worker's key (`AnthropicModelClient.send`), copying the chat's betas;
+    - wraps the answer with the chat, turn, usage and input cost. Nothing is written for the target.
+  - **`liber mcp`** serves the two tools alongside `liber_recall`. Tests can inject a fake sender.
+  - **Docs:** ADR 0024, ARCHITECTURE.md §11 (the new outbound call from `liber mcp`) and §13, README "Naming chats and asking one from another" and settings.
+- **Decisions (ADR 0024):**
+  - Content comes from recorded bodies, not items and blobs (items hold no content; blobs cover only edited items). With `LIBER_RECORD_BODIES=false`, a consult is a readable error.
+  - `tool_choice: none` over stripping tools. Checked against the API reference bundled with Claude Code: `none` is supported on current models, and a `tool_choice` change keeps the tools and system cache but invalidates the messages cache. Stripping tools would lose all of it.
+  - The worker's key, never a client's. The SDK (2.6) sends it as `authorization`.
+- Tests (`tests/test_consult.py`, 57 after the review; `tests/test_mcp_server.py` updated for three tools):
+  - naming: set, rename, clear, slugs, uniqueness, prefixes; unnamed chats neither listed nor askable; the CLI;
+  - list_chats without content;
+  - a consult with the same system prompt, tools and messages as the proxy's render (checked with `pipeline.prepare` on a copy of the database), plus one question, passing the validator;
+  - mid tool loop: the last clean turn;
+  - the target unchanged (rows and branch heads);
+  - a `tool_use` reply is an error and nothing runs;
+  - no worker key: an error, and nothing is sent;
+  - client credentials never used;
+  - injection can't change the system prompt or tools;
+  - unknown or ambiguous chats; an upstream failure; too large for the window; no recorded bodies; a model override;
+  - the dashboard shows names;
+  - in-process MCP calls, and `liber mcp` over stdio against a fake Messages API on localhost (the real client, offline).
+- Review: independent reviewer run. No hard-rule violations; the `prepare()` refactor confirmed behaviour-preserving. Fixed:
+  - Must-fix:
+    - `tool_choice` is set only when the chat has tools;
+    - `from` was shown outside the quoted question unfiltered. It must now be a plain name (letters, digits, spaces, `._-`, at most 40), or the call is a tool error, and `question_message` filters it too;
+    - missing tests: the boundary edge cases (`stop_sequence`, `max_tokens`, `refusal`, `pause_turn`, an error body, no reply, an empty completed reply, a first turn); a chat with no completed turn; `stream` and `metadata` dropped, and no tools; refusal, empty and cut-off answers; a streamed chat with signed thinking and a plan (stale thinking left out, the binding as the proxy sends it); an unedited (passthrough) chat; a forked chat; a render that fails the checks; an older database gaining the column and unique index; a race for one name; client credential headers in the stdio test.
+  - Should-fix:
+    - `liber mcp` migrates an older database before a consult tool call;
+    - the window check includes `max_tokens`;
+    - an enabled thinking budget is capped at 128,000;
+    - "byte for byte" reworded: the same JSON values in Liber's encoding;
+    - consult errors are logged by type only;
+    - stored times read as UTC;
+    - a unique-index race maps to the same readable error.
+  - Kept: prefix addressing (the owner's spec names "ambiguous prefix"; an exact name always wins), and the one query per chat in `named_chats` (fine at local scale).
+- make check: pass (705 tests; Tier 1 unchanged, baseline untouched)
+- Proposed follow-ups (owner to decide; see ADR 0024):
+  - routing between search and consult (search first, escalate when reasoning is needed or the search is stale);
+  - an OpenAI adapter;
+  - video/TikTok ingestion;
+  - project-level routing;
+  - chat cards (goal, constraints, state summary);
+  - a consult proposing edits to the target's plan;
+  - a Tier 2 eval comparing ask_chat with recall-style search on tasks where the plan changed mid-conversation;
+  - consultable content for named chats with `LIBER_RECORD_BODIES=false`.
+- Not done: the dashboard "keep as is" checkboxes. The owner's "Keep item as is" wasn't confirmed as a request.
+- Next step: owner decides ADR 0024.

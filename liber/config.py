@@ -108,6 +108,9 @@ class Settings(BaseSettings):
     # §11: request/response bodies are recorded by default (needed for undo and evals) but can
     # be switched off. Usage numbers and latency are always recorded; they contain no content.
     record_bodies: bool = True
+    # `liber purge` asks "Delete it? [y/N]" before deleting anything (docs/decisions/0023). False:
+    # it deletes without asking, as `--yes` does for one run.
+    purge_confirm: bool = True
 
     # Long replies can stream for many minutes, so the read timeout (the longest silence we
     # tolerate between two chunks) is generous. Connecting should be quick.
@@ -163,6 +166,12 @@ class Settings(BaseSettings):
     recall_page_tokens: int = Field(default=4000, ge=100)
     recall_context_lines: int = Field(default=3, ge=0)
     recall_max_matches: int = Field(default=20, ge=1)
+
+    # Cross-chat consults (`liber_ask_chat`, docs/decisions/0024): the most an answer may use
+    # (thinking included), and a model for every consult instead of the target chat's own (None:
+    # the target's; another model forgoes its prompt cache and its thinking blocks).
+    consult_max_tokens: int = Field(default=16_000, gt=0)
+    consult_model: str | None = None
 
     log_level: str = "INFO"
 
