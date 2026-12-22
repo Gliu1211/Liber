@@ -769,9 +769,11 @@ Template:
      - `claude-opus-5-6` uses Opus 5's 5 / 6.25 / 0.50; it should be 4 / 5 / 0.20;
      - `claude-sonnet-5-6` uses Sonnet 5's 2 / 2.50 / 0.20; its cache read should be 0.10;
      - `claude-fable-5-2` uses Fable 5's 10 / 12.50 / 0.25; it should be 8 / 10 / 0.20;
-     - `claude-mythos-5` and `claude-haiku-4-5` have no price.
-     - Source: the API reference bundled with Claude Code (cached 2026-12-10). Until fixed, `LIBER_PRICING` replaces the table.
+     - `claude-mythos-5-2` (and every Mythos 5.x) and `claude-haiku-4-5` have no price.
+     - Source: the API reference bundled with Claude Code (cached 2026-12-10). Until fixed, `LIBER_PRICING` works around it, but it replaces the whole table, so it must list every model in use.
   2. **A compaction from the start of a chat removes Claude Code's setup message.** Claude Code sends a `system` message of about 9,700 characters as `messages[1]`: environment, date, agent types, skills and the names of deferred tools. A summary covering it replaces it. The summarizer reads the message, but the whole exchange gets at most 120 words, about what the user asked and what was done, so most of the setup is lost. That includes, most likely, the line saying `liber_recall` can be loaded through ToolSearch, which recall depends on. (The offline check used the tests' fake summarizer, so what a real summary keeps wasn't measured.) Not specific to Opus 5.6: Opus 5.5, Sonnet 5.5 and Opus 4.8 get the same message.
   3. **`LIBER_SUMMARY_MODEL` can't be a 5.5 or 5.6 Opus or Sonnet.** `worker/client.structured` sends `thinking: disabled`, which those models reject. The default (Haiku 5.5) is fine.
-- **Not checked:** the real API (needs a key), and Tier 2 on a 5.6 model (its default is Sonnet 5.5).
+- **Not checked:** the real API (needs a key), and Tier 2 on a 5.6 model (it defaults to Sonnet 5.5, judged by Opus 5.5).
+- Review: independent reviewer run. No must-fix; wording fixes above.
+- Checks: lint, types and the Tier 1 gate pass. `test_the_answer_is_wrapped_with_its_source_and_cost` failed once, while four check processes ran at the same time, then passed on every rerun. Likely a race in the test helper: `a_compacted_chat` takes the last request row written as the chat's latest, and rows are written in the background. Not confirmed, not fixed.
 - Next step: owner decides which of the three to fix, each its own PR. Suggested order: 2, 1, 3.
