@@ -10,7 +10,9 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -18,7 +20,7 @@ import pytest
 from fastapi import FastAPI, Request
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from liber import cli, consult, pipeline
 from liber.config import Settings
@@ -27,7 +29,7 @@ from liber.model.anthropic import parse
 from liber.model.validate import validate
 from liber.plan import commands, policy, versions
 from liber.session import names
-from liber.session.store import BranchRecord, SessionRecord, Store
+from liber.session.store import BranchRecord, RequestRecord, SessionRecord, Store
 from liber.worker.client import ModelUnavailable
 from tests.helpers import FakeUpstream, recorded, running_server, summarize_now
 
@@ -313,6 +315,52 @@ async def test_a_consult_is_what_the_proxy_would_send_plus_one_question(
     assert validate(body) == []
     # The chat's last completed turn is included: the latest change is in it.
     assert "Any museums on Day 2?" in json.dumps(body["messages"]) and "Yes, two." in json.dumps(body["messages"])
+
+
+@contextmanager
+def slow_row(number: int) -> Iterator[None]:
+    """Hold up the `number`th `requests` row (from 1) in its worker thread, as a busy machine can.
+
+    Long enough for the next row to overtake it if nothing keeps them in order. When something
+    does, the delay can't change the result, so a test using this never fails by being slow.
+    """
+    started = 0
+
+    def hold(mapper: Any, connection: Any, record: RequestRecord) -> None:
+        nonlocal started
+        started += 1
+        if started == number:
+            time.sleep(0.3)
+
+    event.listen(RequestRecord, "before_insert", hold)
+    try:
+        yield
+    finally:
+        event.remove(RequestRecord, "before_insert", hold)
+
+
+async def test_rows_keep_the_order_of_the_turns_when_a_write_is_slow(
+    app: FastAPI, proxy: httpx.AsyncClient, upstream: FakeUpstream
+) -> None:
+    with slow_row(len(TURNS) - 1):  # the turn before the last
+        await a_chat(app, proxy, upstream)
+
+    sizes = [len(json.loads(row.request_body or "{}")["messages"]) for row in await recorded(app)]
+    assert sizes == [1, 3, 5]  # each turn resends the ones before it
+
+
+async def test_a_consult_answers_from_the_last_turn_when_an_earlier_write_is_slow(
+    app: FastAPI, proxy: httpx.AsyncClient, upstream: FakeUpstream
+) -> None:
+    store: Store = app.state.store
+    with slow_row(len(TURNS) - 1):
+        session = await a_chat(app, proxy, upstream)
+    await names.set_name(store, session, "japan-trip")
+
+    built = await consult.build(store, "japan-trip", "Which day is Kyoto?", None)
+
+    assert isinstance(built, consult.Consult)
+    assert "Kyoto is now Day 5" in json.dumps(built.body["messages"])
 
 
 async def test_a_chat_mid_tool_loop_is_consulted_at_its_last_clean_turn(

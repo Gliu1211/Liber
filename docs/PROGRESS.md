@@ -796,3 +796,20 @@ Template:
 - make check: pass (718 tests; Tier 1 unchanged, baseline untouched). After the review only docs and four test cases changed; lint, types and that test file were rerun and pass (722 tests in all).
 - Proposed follow-up (owner to decide): a live run of the worker with `LIBER_SUMMARY_MODEL=claude-sonnet-5-6`.
 - Next step: owner reviews the PR and decides ADR 0025.
+
+## 2026-12-22 — Request rows are saved in order (the flaky consult tests)
+- Done: consult tests failed now and then on a busy machine, also in CI (#41, a README-only change). **The cause was in the product code, not the tests.**
+  - Each `requests` row is saved by its own background task in its own thread, so a slow write could be overtaken by the next turn's and get the higher id.
+  - Consults, `liber plan`, suggested plans, the chat list and the dashboard all take the highest id as a chat's latest request. In real use, a consult could answer from the turn before the last one. The tests hit it because their turns follow each other within milliseconds.
+  - In the tests, the helper summarized the chat as it was one or two turns earlier, and making the plan then failed with "the summaries of messages 0-1 aren't written yet".
+- Fix: `Store.add_request` saves one row at a time, first come, first served. Still in the background after the reply, so no client waits. A row's 5 s wait for a locked database now counts from when it was handed over, so queued rows don't each add 5 s at shutdown.
+- Decision: order the writes, rather than sort by `created_at` in every place that looks for the latest request. One place to get right, and those queries stay as they are. No ADR.
+- Limit, unchanged: the order is the one replies finish in. For requests that overlap, the last to finish counts as the latest.
+- Tests: a slow write before the last turn (row order, and what a consult answers from); time spent queueing. The first two failed before the fix. No retries or longer waits were added, and the helper is unchanged.
+- Measured with 8 busy loops on 4 cores:
+  - quick 6-turn chats: 29 of 641 had rows out of order before, 0 of 635 after;
+  - with the first turn's write slowed by 0.3 s: 18 consult tests fail before, all pass after;
+  - `tests/test_consult.py`, 8 at a time: 1 of 48 runs failed before; 0 of 40 after (24 of them on the final code).
+- Review: independent reviewer run. No must-fix; its should-fix (the wait at shutdown) is fixed above.
+- make check: pass (708 tests; Tier 1 unchanged, baseline untouched)
+- Next step: owner reviews the PR.
