@@ -9,7 +9,7 @@ the SDK directly; tests pass a fake that never touches the network (hard rule 7)
   model-specific, stateless, returns `input_tokens`).
 - `structured` asks for a JSON reply with structured outputs (`output_config.format`), so the
   reply has the shape Liber asks for, whatever the conversation text says. Thinking is turned off
-  on the models that allow it and left out of the request on the others (docs/decisions/0025).
+  on the models that allow it and left out of the request on the others (docs/decisions/0026).
 
 It uses its own key (LIBER_WORKER_API_KEY), never a client's: Liber passes client credentials
 through and never keeps them (hard rule 2), and the worker runs when no request is in flight.
