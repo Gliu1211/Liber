@@ -795,7 +795,7 @@ Template:
 - Review: independent reviewer run. No must-fix. Done: the cost of a repeated timeout written into the ADR; a test case for every listed model; README says it's untried live. For the owner, if ADR 0026 is accepted: point ADR 0013 decision 4 ("thinking off") at it.
 - make check: pass (718 tests; Tier 1 unchanged, baseline untouched). After the review only docs and four test cases changed; lint, types and that test file were rerun and pass (722 tests in all).
 - Proposed follow-up (owner to decide): a live run of the worker with `LIBER_SUMMARY_MODEL=claude-sonnet-5-6`.
-- Next step: owner reviews the PR and decides ADR 0025.
+- Next step: owner reviews the PR and decides ADR 0026.
 
 ## 2026-12-22 — Request rows are saved in order (the flaky consult tests)
 - Done: consult tests failed now and then on a busy machine, also in CI (#41, a README-only change). **The cause was in the product code, not the tests.**
