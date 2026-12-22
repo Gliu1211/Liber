@@ -45,6 +45,7 @@ class ModelPrice(Rates):
 # cache_write is the 5-minute one). Check the current price list; LIBER_PRICING (JSON) replaces the
 # whole table. Keys are model id prefixes; the longest matching one is used, so a point release priced
 # differently from its base model needs its own entry (cache reads aren't always 0.1 x input).
+# ("claude-fable-5-2" would also match a dated "claude-fable-5-2026..."; ids this new carry no date.)
 # "claude-opus-4" is the price of Opus 4.5 to 4.8; Opus 4 and 4.1 cost more, but are retired from the API.
 DEFAULT_PRICING = {
     "claude-fable-5-2": ModelPrice(input=8.0, cache_write=10.0, cache_read=0.20),

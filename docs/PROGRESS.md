@@ -790,10 +790,11 @@ Template:
 
   - The Fable 5 error wasn't in the previous entry. Fable 5.1 keeps 0.25 through its own entry.
   - The other entries already matched, including both Haiku 5.5 tiers.
-- Tests: `test_default_prices_match_the_published_ones` checks each priced model by its full id (it replaces the Sonnet 5.5 test and covers the same cases). The four corrected models failed before the change.
+- Tests: `test_default_prices_match_the_published_ones` checks every table entry by full model id, except Haiku 5.5, which has its own test (it replaces the Sonnet 5.5 test and covers the same cases). The four corrected models failed before the change.
 - Decisions: figures only, so no ADR.
 - Not changed (owner to decide):
   - Models with no price still show none: Mythos 5.x, Haiku 4.5, and the retired Sonnet 4 and 4.5. Published: Mythos 5.2 8 / 10 / 0.20; Mythos 5.1 10 / 12.50 / 0.25; Mythos 5 10 / 12.50 / 1; Haiku 4.5 1 / 1.25 / 0.10.
   - Opus 4 and 4.1 match the `claude-opus-4` entry (5 / 6.25 / 0.50), but cost 15 / 18.75 / 1.50. Both are retired from the Claude API and remain only on some cloud platforms.
+- Review: independent reviewer run. No must-fix. Its one should-fix is noted in the table's comment: the `claude-fable-5-2` prefix would also match a dated Fable 5 id (`claude-fable-5-2026…`). Anthropic's current ids for these models carry no date.
 - make check: pass (718 tests; Tier 1 gate passed, baseline untouched)
 - Next step: owner reviews the PR. Problems 2 and 3 of the previous entry are still open.
