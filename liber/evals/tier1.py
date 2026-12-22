@@ -46,7 +46,7 @@ from liber.evals.replay import ReplayedRequest, SessionFixture, load_sessions, r
 from liber.model.anthropic import RecentRequests, parse, render
 from liber.model.items import ExchangeSummary, Kind, Operation, OperationKind, Plan
 from liber.plan import versions
-from liber.plan.apply import exchange_starts, summarize_operation
+from liber.plan.apply import exchange_starts, setup_ids, summarize_operation
 from liber.session.store import Store, checkpointing
 
 OVERHEAD_BUDGET_MS = 20.0  # §3 / ADR 0011: request-path p95 budget for steps 2-5
@@ -147,12 +147,24 @@ def standard_plan(session: SessionFixture, recall_hints: bool = False) -> Standa
     None for a session with fewer than three exchanges: there would be nothing live left.
     `recall_hints`: the same plan with its texts naming liber_recall (docs/decisions/0021).
     """
-    items = parse(session.request).items
+    parsed = parse(session.request)
+    items = parsed.items
     starts = exchange_starts(session.request["messages"])
     if len(starts) < 3:
         return None
     summaries = fixture_summaries(1)
-    first = [summarize_operation(items, 0, starts[1] - 1, 1, summaries, recall_hints=recall_hints)]
+    # With the setup kept, as `liber plan create` makes them (docs/decisions/0025).
+    first = [
+        summarize_operation(
+            items,
+            0,
+            starts[1] - 1,
+            1,
+            summaries,
+            recall_hints=recall_hints,
+            setup_item_ids=setup_ids(parsed, 0, starts[1] - 1),
+        )
+    ]
     large = tuple(
         item.id
         for item in items
@@ -165,7 +177,17 @@ def standard_plan(session: SessionFixture, recall_hints: bool = False) -> Standa
             kind=OperationKind.OFFLOAD, item_ids=large, note="large tool result", recall_hints=recall_hints
         )
         first.append(offload)
-    second = (summarize_operation(items, starts[1], starts[2] - 1, 2, summaries, recall_hints=recall_hints),)
+    second = (
+        summarize_operation(
+            items,
+            starts[1],
+            starts[2] - 1,
+            2,
+            summaries,
+            recall_hints=recall_hints,
+            setup_item_ids=setup_ids(parsed, starts[1], starts[2] - 1),
+        ),
+    )
     return StandardPlan(tuple(first), second)
 
 

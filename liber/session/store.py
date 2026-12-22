@@ -217,6 +217,9 @@ class ItemRecord(Base):
     topic: Mapped[str | None]
     tool_use_id: Mapped[str | None]
     depends_on: Mapped[str | None]
+    # items.Setup: is it the client's setup, kept through a summary (docs/decisions/0025)? NULL in
+    # rows from before the column existed, until chain.fill_setup reads the chat's next request.
+    setup: Mapped[str | None]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

@@ -112,6 +112,11 @@ them; their text is copied into the summary block
 liber plan create --session SESSION --summarize-through 9 --pin ITEM_ID --pin ITEM_ID
 ```
 
+Claude Code's own setup needs no pin: CLAUDE.md, the other reminders that open a turn, and its system
+messages (environment, skills, tool names) are kept through every summary
+([ADR 0025](docs/decisions/0025-keep-client-setup-through-a-summary.md)). To leave out a large one,
+delete or offload it before the summary or in the same command.
+
 Text, tool calls and tool results can be pinned, not thinking or images. The text is read from
 the session's recorded requests, so pinning needs `LIBER_RECORD_BODIES` on (the default).
 

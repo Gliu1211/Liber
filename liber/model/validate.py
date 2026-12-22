@@ -122,15 +122,19 @@ def in_flight_tool_loop_start(messages: list[Any]) -> int | None:
     """Index of the first message of the tool loop in progress, or None if none is in progress.
 
     A loop is in progress when the last turn carries tool results: the model is mid-turn,
-    calling tools. The loop began right after the last user message that *started* an exchange
-    (one with no tool results). Plans must never touch these messages (§5).
+    calling tools. The loop began after the last user message that *started* an exchange (one with
+    no tool results) and the system messages sent with it: those open the turn, and setup kept
+    through a summary may join them (docs/decisions/0025). Plans must never touch the loop (§5).
     """
     if not tool_results_in(last_turn(messages)):
         return None
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if isinstance(message, dict) and message.get("role") == "user" and not tool_results_in(message):
-            return index + 1
+            start = index + 1
+            while messages[start].get("role") == "system":  # stops at the latest at the tool results
+                start += 1
+            return start
     return 0
 
 

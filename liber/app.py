@@ -35,7 +35,7 @@ from liber.cache.content import keep_originals
 from liber.config import Settings
 from liber.dashboard.routes import router as dashboard_router
 from liber.log import configure_logging
-from liber.model.anthropic import RecentRequests
+from liber.model.anthropic import ParsedRequest, RecentRequests
 from liber.model.items import Item
 from liber.pipeline import Prepared, prepare
 from liber.plan.policy import plan_policy
@@ -49,6 +49,7 @@ from liber.proxy.forward import (
     streaming_response,
 )
 from liber.proxy.sse import CapturedReply, ReplyCapture
+from liber.session.chain import fill_setup
 from liber.session.store import RequestRecord, Store, checkpointing, recordable_headers
 from liber.worker.client import AnthropicModelClient, ModelClient
 from liber.worker.run import Worker, running
@@ -102,6 +103,8 @@ def create_app(
     # (session, plan version) pairs whose originals are stored, or being stored: every request of a
     # version replaces the same items, so they're written once, not on every request.
     app.state.originals_kept = set()
+    # Sessions whose items all say whether they're the client's setup (ADR 0025): checked once each.
+    app.state.setup_filled = set()
     app.state.plan_policy = plan_policy(settings)  # §6 break points
     # Order matters: the specific routes first, then the catch-all for everything else.
     app.include_router(dashboard_router)  # /liber/..., §10: never forwarded upstream
@@ -128,19 +131,19 @@ async def proxy_messages(request: Request) -> Response:
     try:
         upstream = await open_upstream(app.state.client, request, prepared.body, prepared.betas)
     except Exception as exc:
-        return forwarding_failed(app, record, exc, started)
+        return forwarding_failed(app, record, exc, started, prepared.parsed)
 
     try:
         record.status_code = upstream.status_code
         record.upstream_request_id = upstream.headers.get("request-id")
         record.latency_ms = elapsed_ms(started)
         capture = ReplyCapture(upstream.headers.get("content-type", ""), upstream.headers.get("content-encoding"))
-        finish = recording_finisher(app, record, capture, started)
+        finish = recording_finisher(app, record, capture, started, prepared.parsed)
         return streaming_response(upstream, relay(upstream, on_chunk=capture.feed, on_end=finish))
     except Exception as exc:
         # Nothing has been sent to the client yet, so it can still get a clean error.
         await upstream.aclose()
-        return forwarding_failed(app, record, exc, started)
+        return forwarding_failed(app, record, exc, started, prepared.parsed)
 
 
 def create_worker(settings: Settings, store: Store, model_client: ModelClient | None) -> Worker | None:
@@ -174,14 +177,16 @@ async def proxy_other(request: Request) -> Response:
     return streaming_response(upstream, relay(upstream))
 
 
-def forwarding_failed(app: FastAPI, record: RequestRecord, exc: Exception, started: float) -> Response:
+def forwarding_failed(
+    app: FastAPI, record: RequestRecord, exc: Exception, started: float, parsed: ParsedRequest | None
+) -> Response:
     """The request could not be forwarded: answer with an API-style error and record why."""
     log_forwarding_failure(record.path, exc)
     response = gateway_error(exc)
     record.status_code = response.status_code
     record.error = f"could not forward: {describe(exc)}"
     record.duration_ms = elapsed_ms(started)
-    spawn_write(app, record)
+    spawn_write(app, record, parsed)
     return response
 
 
@@ -239,7 +244,7 @@ def request_summary(decoded: Any) -> tuple[str | None, bool | None]:
 
 
 def recording_finisher(
-    app: FastAPI, record: RequestRecord, capture: ReplyCapture, started: float
+    app: FastAPI, record: RequestRecord, capture: ReplyCapture, started: float, parsed: ParsedRequest | None
 ) -> Callable[[str | None], None]:
     """The `on_end` callback for relay(): completes the record once the body has ended."""
     keep_body: bool = app.state.settings.record_bodies
@@ -251,7 +256,7 @@ def recording_finisher(
             fill_from_reply(record, capture.result(), keep_body)
             problems = [p for p in (relay_error, record.error) if p]
             record.error = "; ".join(problems) or None
-            spawn_write(app, record)
+            spawn_write(app, record, parsed)
         except Exception:
             log.exception("recording_failed", path=record.path)
 
@@ -274,16 +279,16 @@ def elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 2)
 
 
-def spawn_write(app: FastAPI, record: RequestRecord) -> None:
+def spawn_write(app: FastAPI, record: RequestRecord, parsed: ParsedRequest | None) -> None:
     """Save `record` in a background task, so the client's response never waits on the database."""
-    task = asyncio.create_task(_write(app, record))
+    task = asyncio.create_task(_write(app, record, parsed))
     # Keep a reference until the task is done (asyncio only keeps weak references to tasks),
     # and so shutdown and tests can wait for pending writes.
     app.state.pending_writes.add(task)
     task.add_done_callback(app.state.pending_writes.discard)
 
 
-async def _write(app: FastAPI, record: RequestRecord) -> None:
+async def _write(app: FastAPI, record: RequestRecord, parsed: ParsedRequest | None) -> None:
     try:
         await app.state.store.add_request(record)
     except Exception:
@@ -301,6 +306,19 @@ async def _write(app: FastAPI, record: RequestRecord) -> None:
         duration_ms=record.duration_ms,
         error=record.error,
     )
+    if parsed is not None and record.session_id is not None:
+        await _fill_setup(app, record.session_id, parsed)
+
+
+async def _fill_setup(app: FastAPI, session_id: str, parsed: ParsedRequest) -> None:
+    """Complete the rows of a chat recorded by an older Liber (ADR 0025); nothing to do for others."""
+    if session_id in app.state.setup_filled:
+        return
+    try:
+        if await fill_setup(app.state.store, session_id, parsed):
+            app.state.setup_filled.add(session_id)
+    except Exception as exc:  # tried again with the chat's next request
+        log.warning("filling_setup_failed", session_id=session_id, error=type(exc).__name__)
 
 
 def spawn_keep_originals(app: FastAPI, prepared: Prepared) -> None:
