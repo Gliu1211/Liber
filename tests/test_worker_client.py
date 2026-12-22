@@ -8,10 +8,11 @@ import pytest
 from anthropic import BadRequestError
 
 from liber.cache import exchanges
+from liber.config import DEFAULT_SUMMARY_MODEL
 from liber.model.anthropic import parse
 from liber.plan import cost
 from liber.worker.client import AnthropicModelClient, ModelReplyRejected, ModelUnavailable, WorkerMisconfigured
-from liber.worker.summarize import SUMMARY_SCHEMA
+from liber.worker.summarize import MAX_REPLY_TOKENS, SUMMARY_SCHEMA, summarize
 from liber.worker.tokens import stub_tool
 
 KEY = "sk-ant-WORKER-test-key"
@@ -58,6 +59,82 @@ async def test_structured_asks_for_json_with_the_schema_and_no_thinking() -> Non
     assert sent["thinking"] == {"type": "disabled"} and sent["max_tokens"] == 512
 
 
+def client_on_an_always_thinking_model(thinking_tokens: int, seen: list[dict[str, Any]]) -> AnthropicModelClient:
+    """A fake API with the documented rules of Opus/Sonnet 5.5 and 5.6: {"type": "disabled"} is a 400
+    at every effort, and thinking (here `thinking_tokens` of it) counts toward `max_tokens`."""
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        sent = json.loads(request.content)
+        seen.append(sent)
+        if sent.get("thinking", {"type": "adaptive"})["type"] != "adaptive":
+            error = {"type": "invalid_request_error", "message": "thinking.type: not supported for this model"}
+            return httpx2.Response(400, json={"type": "error", "error": error})
+        if sent["max_tokens"] < thinking_tokens + MAX_REPLY_TOKENS:
+            return httpx2.Response(200, json=message("", stop_reason="max_tokens"))
+        reply = message('{"topic": "t", "summary": "s", "keep_code": []}')
+        reply["content"].insert(0, {"type": "thinking", "thinking": "", "signature": "sig"})
+        return httpx2.Response(200, json=reply)
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    return AnthropicModelClient(KEY, "https://upstream.test", http_client=http)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+        "claude-fable-5-2",
+        "claude-opus-9",  # not known yet: leaving `thinking` out works on every model
+    ],
+)
+async def test_a_model_that_always_thinks_can_write_summaries(model: str) -> None:
+    seen: list[dict[str, Any]] = []
+    client = client_on_an_always_thinking_model(thinking_tokens=2000, seen=seen)
+    request = {
+        "model": "claude-opus-5-6",
+        "messages": [
+            {"role": "user", "content": "u0"},
+            {"role": "assistant", "content": "a0"},
+            {"role": "user", "content": "u1"},
+        ],
+    }
+    [exchange] = exchanges.completed_exchanges(parse(request).items)
+
+    summary = await summarize(client, model, exchange)
+
+    assert (summary.topic, summary.summary) == ("t", "s")
+    [sent] = seen
+    assert "thinking" not in sent and sent["output_config"]["effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        DEFAULT_SUMMARY_MODEL,
+        "claude-haiku-5-5-20261001",  # a dated snapshot of the default
+        "claude-opus-5",  # not to be taken for claude-opus-5-5, or the other way around
+        "claude-sonnet-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-5",
+        "claude-haiku-4-5",
+    ],
+)
+async def test_a_model_that_can_skip_thinking_still_does(model: str) -> None:
+    seen: list[httpx2.Request] = []
+    client = client_answering(200, message('{"topic": "t", "summary": "s"}'), seen)
+
+    await client.structured(model, "s", "p", SUMMARY_SCHEMA, 512)
+
+    sent = json.loads(seen[0].content)
+    assert sent["thinking"] == {"type": "disabled"} and sent["max_tokens"] == 512
+
+
 async def test_count_tokens_uses_the_counting_endpoint() -> None:
     seen: list[httpx2.Request] = []
     client = client_answering(200, {"input_tokens": 42}, seen)
@@ -99,7 +176,14 @@ async def test_a_bad_request_is_not_retried() -> None:
 
 
 @pytest.mark.parametrize(
-    "reply", [message("", stop_reason="refusal"), message('{"topic"', stop_reason="max_tokens"), message("not json")]
+    "reply",
+    [
+        message("", stop_reason="refusal"),
+        message('{"topic"', stop_reason="max_tokens"),
+        message("not json"),
+        # Opus/Sonnet 5.6: the output never matched the schema. Docs: discard it, even if it's JSON.
+        message('{"topic": "t", "summary": "s"}', stop_reason="schema_enforcement_failed"),
+    ],
 )
 async def test_a_reply_liber_cant_use_is_rejected(reply: dict[str, Any]) -> None:
     client = client_answering(200, reply, [])

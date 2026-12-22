@@ -777,3 +777,22 @@ Template:
 - Review: independent reviewer run. No must-fix; wording fixes above.
 - Checks: lint, types and the Tier 1 gate pass. `test_the_answer_is_wrapped_with_its_source_and_cost` failed once, while four check processes ran at the same time, then passed on every rerun. Likely a race in the test helper: `a_compacted_chat` takes the last request row written as the chat's latest, and rows are written in the background. Not confirmed, not fixed.
 - Next step: owner decides which of the three to fix, each its own PR. Suggested order: 2, 1, 3.
+
+## 2026-12-22 — Opus and Sonnet 5.5/5.6 can write summaries (ADR 0025, Proposed)
+- Fixes problem 3 of the previous entry. Started by the owner from the project's setup card.
+- **Cause, confirmed** in `worker/client.structured` and in Anthropic's docs (links in the ADR): it sent `thinking: {"type": "disabled"}` to every model. Opus and Sonnet 5.5 and 5.6 (and every Fable and Mythos) answer that with a 400 at every effort, and the worker gives up on the exchange.
+- Done:
+  - `thinking: disabled` goes only to the models documented to accept it (`THINKING_CAN_BE_OFF`, whole ids, snapshot dates ignored). The default, Haiku 5.5, is on the list: its request is unchanged.
+  - Other models, unknown ones included, get no `thinking` field, the same low effort, and 4,000 more `max_tokens`, since thinking counts toward that limit.
+  - A reply stopped with `schema_enforcement_failed` (new on models after 5.5) is rejected, as the docs say to.
+  - `PROMPT_VERSION` not raised, so summaries already written are kept.
+  - README settings table; [ADR 0025](decisions/0025-summary-models-that-always-think.md).
+- Tests (`tests/test_worker_client.py`), written first and seen failing: a summary written through a fake API that enforces the documented rules (400 on disabled thinking, thinking counted toward `max_tokens`) for Opus and Sonnet 5.5 and 5.6, Fable 5.2 and an unknown model; the models that can skip thinking still send `disabled` and the same `max_tokens`; the new stop reason.
+- **Not checked against the real API** (needs a key):
+  - that these models accept the new request, and how good their summaries are;
+  - how much they think at low effort, so whether 4,000 tokens is enough and a call ends within the worker's 60-second timeout;
+  - what it costs.
+- Review: independent reviewer run. No must-fix. Done: the cost of a repeated timeout written into the ADR; a test case for every listed model; README says it's untried live. For the owner, if ADR 0025 is accepted: point ADR 0013 decision 4 ("thinking off") at it.
+- make check: pass (718 tests; Tier 1 unchanged, baseline untouched). After the review only docs and four test cases changed; lint, types and that test file were rerun and pass (722 tests in all).
+- Proposed follow-up (owner to decide): a live run of the worker with `LIBER_SUMMARY_MODEL=claude-sonnet-5-6`.
+- Next step: owner reviews the PR and decides ADR 0025.
