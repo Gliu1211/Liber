@@ -798,7 +798,7 @@ Template:
   - `validate.last_turn` finds the last user or assistant message, looking past `system` messages at the end. `policy.at_clean_turn_boundary` (can a plan take effect here?) and `validate.in_flight_tool_loop_start` (is a tool loop in progress?) both use it.
   - The activation point (ADR 0012) is now the user's message, not a `system` message after it. If a client ever drops or rewrites that one, later reasoning is still kept.
   - The second function closes the hard rule 6 gap: the validator checks such a loop again, and `stale_thinking_point` keeps its thinking.
-- Decision: no new ADR. ADR 0004 A1's rule and its reason (no tool loop in flight) are unchanged; "latest message" got a dated clarification there, in ADR 0012 and in ARCHITECTURE.md §6.
+- Decision: no new ADR. ADR 0004 A1's rule and its reason (no tool loop in flight) are unchanged; dated notes say what "latest message" means there, and where the activation point now stops in ADR 0012. ARCHITECTURE.md §6 says the same as the first.
 - Tests: `tests/test_trailing_system_messages.py`; 16 of its 21 cases fail on the old code.
 - Checked end to end, offline: Claude Code 2.1.356 → `liber serve` → the fake API that rejects thinking whose history changed. Opus 4.8 and Sonnet 5, 6 turns each: the plan took effect on the next turn, stayed through the tool loops, and undo worked. Every request got a 200, no thinking mismatched, one session per chat.
 - Not checked: the real API.
@@ -807,4 +807,5 @@ Template:
   - One left pending takes effect by itself after 5 idle minutes, as §6 says and as it already did on other models. So does one past the threshold, if `threshold_auto_apply` is on.
 - Review: independent reviewer run, no must-fix. Its should-fix items are done: the activation point above, tests for the idle break point and for server tools, and the note for users.
 - Open (found by the reviewer, older than this change, owner to decide): if the API pauses one of its own tools (`server_tool_use`) inside a client tool loop, no loop is recognised, so a request that doesn't continue from the plan could lose that turn's thinking.
+- **Open: the consult tests sometimes fail when the machine is busy** (once in the earlier session, once here). Cause now confirmed, on `main` too: `tests/test_consult.py` `a_compacted_chat` takes the newest row in `requests` as the chat's latest request, but rows are written in the background and can finish out of order. Delaying the first write by 0.5 s makes it fail every time. Likely fix: `a_chat` waits for pending writes after each turn. Its own PR, if the owner wants it.
 - Next step: build ADR 0025 (accepted).

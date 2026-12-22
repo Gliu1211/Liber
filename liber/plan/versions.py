@@ -137,9 +137,9 @@ def request_undo(db: Connection, session_id: str, now: datetime) -> PlanVersion:
 def promote(db: Connection, session_id: str, version: int, activation: tuple[int, str], now: datetime) -> None:
     """Make the pending `version` the applied one (a no-op if someone else already did).
 
-    `activation`: the length and last chain hash of the request it takes effect on. Thinking from
-    before that point was produced against another rendering, so later requests leave it out
-    (ADR 0012).
+    `activation`: how many messages there are up to the user turn it takes effect on, and that
+    message's chain hash. Thinking from before that point was produced against another rendering,
+    so later requests leave it out (ADR 0012).
     """
     at_messages, last_hash = activation
     db.execute(
