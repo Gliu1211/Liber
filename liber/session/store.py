@@ -32,6 +32,7 @@ instead, so that work never lands on the request path.
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -62,6 +63,10 @@ T = TypeVar("T")
 # The request path's writes (identification, applying a plan) wait at most this long for another
 # writer to finish before Liber steps aside (§3 budget, docs/decisions/0003).
 SQLITE_BUSY_TIMEOUT_MS = 100
+
+# A `requests` row waits at most this long, from when it is handed over, for the rows ahead of it
+# and for other writers. Nobody waits for it except shutdown.
+REQUEST_ROW_TIMEOUT_MS = 5000
 
 
 class VacuumIncomplete(Exception):
@@ -359,6 +364,8 @@ class Store:
         self._sessions = sessionmaker(self.engine, expire_on_commit=False)
         # One conversation update at a time (see session/chain.py:identify).
         self.lock = asyncio.Lock()
+        # One `requests` row at a time, in the order they were handed over (see add_request).
+        self._request_rows = asyncio.Lock()
 
     async def run(self, work: Callable[[Session], T], busy_timeout_ms: int = 5000, immediate: bool = False) -> T:
         """Run `work(db)` in one transaction on a worker thread; commit if it returns normally.
@@ -388,7 +395,22 @@ class Store:
         await self.run(create)
 
     async def add_request(self, record: RequestRecord) -> None:
-        await self.run(lambda db: db.add(record))
+        """Save one `requests` row. Rows get their ids in the order this is called, which for the
+        proxy is the order the replies finished.
+
+        Consults, `liber plan` and the dashboard take the row with the highest id as a chat's
+        latest request. Each write runs in its own thread, so without the lock a slow write could
+        be overtaken by the next turn's, and an older turn would then look like the latest.
+        asyncio.Lock lets waiters in first come, first served. This runs in a background task
+        after the reply (app.py:spawn_write), so no client waits for it.
+        """
+        handed_over = time.monotonic()
+        async with self._request_rows:
+            # Time spent queueing counts. Otherwise, with the database locked by another process,
+            # each queued row would wait the full time after the one before it, and so would shutdown.
+            waited_ms = int((time.monotonic() - handed_over) * 1000)
+            left_ms = max(SQLITE_BUSY_TIMEOUT_MS, REQUEST_ROW_TIMEOUT_MS - waited_ms)
+            await self.run(lambda db: db.add(record), busy_timeout_ms=left_ms)
 
     async def list_requests(self) -> list[RequestRecord]:
         return await self.run(lambda db: list(db.scalars(select(RequestRecord).order_by(RequestRecord.id))))
