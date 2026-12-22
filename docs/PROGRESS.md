@@ -792,3 +792,14 @@ Template:
 - **Owner decision (2026-12-22): ADR 0025 accepted**, and the Opus 4.8 and Sonnet 5 fix comes first, as its own PR.
 - Review: the reviewer found four must-fix gaps in the first draft (estimates can't see text, merging fields, deleted setup coming back, the rule 6 gap above); all are addressed.
 - Next step: the Opus 4.8 and Sonnet 5 fix (small, and ADR 0025 depends on it there), then building ADR 0025. Still the owner's to decide: prices, then `LIBER_SUMMARY_MODEL`.
+
+## 2026-12-22 — Fix: plans never took effect on Opus 4.8 and Sonnet 5
+- Done, as the owner asked (before building ADR 0025). Claude Code ends these models' requests with a `system` message, and Liber judged a request by its last message.
+  - `validate.last_turn` finds the last user or assistant message, looking past `system` messages at the end. `policy.at_clean_turn_boundary` (can a plan take effect here?) and `validate.in_flight_tool_loop_start` (is a tool loop in progress?) both use it.
+  - The second one closes the hard rule 6 gap: the validator checks such a loop again, and `stale_thinking_point` keeps its thinking.
+- Decision: no new ADR. ADR 0004 A1's rule and its reason (no tool loop in flight) are unchanged; "latest message" got a dated clarification there and in ARCHITECTURE.md §6.
+- Tests: `tests/test_trailing_system_messages.py`; 12 of its 16 cases failed before the fix.
+- Checked end to end, offline: Claude Code 2.1.356 → `liber serve` → the fake API that rejects thinking whose history changed. Opus 4.8 and Sonnet 5, 6 turns each: the plan took effect on the next turn, stayed through the tool loops, and undo worked. Every request got a 200, no thinking mismatched, one session per chat.
+- Not checked: the real API.
+- **What this changes for users:** a plan left pending on these models can now take effect by itself after 5 idle minutes, as §6 says and as it already did on other models.
+- Next step: build ADR 0025 (accepted).

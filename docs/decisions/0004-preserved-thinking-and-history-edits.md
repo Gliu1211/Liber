@@ -58,6 +58,8 @@ Option 1, applied only to requests Liber actually changes ("rendered" outcome): 
   message is a user turn that starts a new exchange (no `tool_result` blocks), so no tool loop is
   in flight and no mid-task reasoning is dropped. Otherwise the pending plan waits for the next
   clean boundary (§6). The docs say not to compact between a `tool_use` and its `tool_result`.
+  *(Clarified 2026-12-22: "latest message" looks past `system` messages at the end of the request.
+  Claude Code adds them after the user's message, on some models every time.)*
 - **A2. Byte-identical rendering.** Rendering the same client history with the same plan
   version must produce identical bytes every time. Otherwise every request after a compaction
   would fail the check again and drop fresh reasoning. New Tier 1 metric: `render_determinism`

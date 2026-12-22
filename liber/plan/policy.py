@@ -1,10 +1,10 @@
 """When a plan takes effect: break points and clean turn boundaries (ARCHITECTURE.md §6, ADR 0004 A1).
 
 A pending plan version becomes the applied one only at a break point, and only on a request
-that ends at a clean turn boundary: its latest message is a user turn with no tool results, so
-no tool loop is in flight and no mid-task reasoning is lost. Once applied, a version is used on
-every request, including those in the middle of a tool loop (the plan never touches the
-current turn), so the rendered history doesn't flip between versions.
+that ends at a clean turn boundary: its latest message (system messages aside) is a user turn
+with no tool results, so no tool loop is in flight and no mid-task reasoning is lost. Once
+applied, a version is used on every request, including those in the middle of a tool loop (the
+plan never touches the current turn), so the rendered history doesn't flip between versions.
 
 The break points (§6):
     1. the user asks for it: `liber plan apply`, or undo
@@ -25,7 +25,7 @@ from typing import Any
 
 from liber.config import Settings
 from liber.model.items import Plan
-from liber.model.validate import in_flight_tool_loop_start, tool_results_in
+from liber.model.validate import in_flight_tool_loop_start, last_turn, tool_results_in
 from liber.plan.versions import EMPTY, PlanState, PlanVersion
 
 # Context windows by model id prefix (checked 2026-11-04), for the threshold break point.
@@ -84,10 +84,12 @@ class Candidate:
 
 
 def at_clean_turn_boundary(messages: list[Any]) -> bool:
-    """Does the request end with a user turn that starts a new exchange (ADR 0004 A1)?"""
-    if not messages or not isinstance(messages[-1], dict):
-        return False
-    return messages[-1].get("role") == "user" and not tool_results_in(messages[-1])
+    """Does the request end with a user turn that starts a new exchange (ADR 0004 A1)?
+
+    System messages after that turn don't count: they go out with it (`last_turn`).
+    """
+    turn = last_turn(messages)
+    return isinstance(turn, dict) and turn.get("role") == "user" and not tool_results_in(turn)
 
 
 def context_window(model: Any) -> int | None:

@@ -166,7 +166,7 @@ If validation fails → forward the original request and record the failure.
 
 ## 6. Edit policy and break points
 
-Edits move from pending to applied only at a **break point**, and only when the request ends at a **clean turn boundary**: its latest message is a user turn with no `tool_result` blocks (ADR 0004 A1). Otherwise the plan stays pending until the next clean boundary. The break points are:
+Edits move from pending to applied only at a **break point**, and only when the request ends at a **clean turn boundary**: its latest message is a user turn with no `tool_result` blocks (ADR 0004 A1). System messages after that turn are looked past, here and when finding the in-flight tool loop (§5): Claude Code adds them to the turn they follow. Otherwise the plan stays pending until the next clean boundary. The break points are:
 1. **User clicks Apply** in the dashboard.
 2. **Threshold:** context exceeds a configurable share of the window, set per model (default 70% for 200k windows, 20% for 1M windows). v1 behavior: the dashboard marks the chat and shows the suggested plan; auto-apply is **opt-in**, and creates and applies the suggested plan ([ADR 0020](docs/decisions/0020-suggested-plans.md)).
 3. **Idle:** the session has been idle longer than the provider's cache lifetime (configurable, default 5 minutes) — the cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
