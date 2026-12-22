@@ -20,7 +20,7 @@ from liber.model.anthropic import RecentRequests, parse
 from liber.model.validate import in_flight_tool_loop_start, validate
 from liber.plan import versions
 from liber.plan.apply import summarize_operation
-from liber.plan.policy import at_clean_turn_boundary
+from liber.plan.policy import PlanPolicy, at_clean_turn_boundary
 from liber.session.store import Store
 
 Message = dict[str, Any]
@@ -62,6 +62,11 @@ def tokens_left(n: int, newest: bool = False) -> Message:
     return {"role": "system", "content": marked if newest else text}
 
 
+SERVER_TOOL_CALL: Message = {
+    "role": "assistant",
+    "content": [{"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "x"}}],
+}
+RESULT_AND_TEXT: Message = {"role": "user", "content": [*tool_result(1)["content"], {"type": "text", "text": "also"}]}
 EFFORT_ONLY: Message = {"role": "system", "content": [], "output_config": {"effort": "low"}}
 
 HISTORY = [user("question 0"), tokens_left(90), answer(0), user("question 1"), tokens_left(80), answer(1)]
@@ -109,7 +114,7 @@ async def test_a_plan_takes_effect_on_a_new_turn_that_ends_in_a_system_message(s
     assert sent["messages"][0]["content"][0]["text"].startswith('<liber:summary block="1"')
     assert sent["messages"][-2:] == NEW_TURN[-2:]  # the turn itself is exactly the client's
     assert thinking_texts(sent) == []  # all of it was produced before the plan (ADR 0012)
-    assert (state.applied.number, state.activated_at) == (1, len(NEW_TURN))
+    assert (state.applied.number, state.activated_at) == (1, len(NEW_TURN) - 1)  # at the user's message
 
 
 async def test_the_plan_stays_in_effect_through_the_turns_tool_loop(store: Store) -> None:
@@ -125,6 +130,36 @@ async def test_the_plan_stays_in_effect_through_the_turns_tool_loop(store: Store
     assert sent["messages"][: len(first["messages"]) - 1] == first["messages"][:-1]
     assert sent["messages"][-3:] == MID_LOOP[-3:]
     assert thinking_texts(sent) == ["reasoning 2"]  # produced after the plan: kept
+
+
+async def test_a_pending_plan_takes_effect_by_itself_after_the_idle_time(store: Store) -> None:
+    # §6's idle break point: nobody ran `liber plan apply`. An idle time of -1 means "always idle".
+    recent = RecentRequests()
+    first = await send(store, recent, request(HISTORY[:5]))
+    assert first.session_id is not None
+    items = parse(request(NEW_TURN)).items
+    summary = summarize_operation(items, first=0, last=2, block_number=1, summaries=fixture_summaries(1))
+    await versions.create(store, first.session_id, (summary,))
+
+    always_idle = PlanPolicy(idle_apply_seconds=-1)
+    prepared = await pipeline.prepare(store, json.dumps(request(NEW_TURN)).encode(), recent, always_idle)
+
+    assert (prepared.outcome, prepared.plan_version) == ("rendered", 1)
+
+
+@pytest.mark.parametrize("replacement", [[], [tokens_left(1)]], ids=["dropped", "rewritten"])
+async def test_later_thinking_is_kept_if_the_client_changes_that_system_message(
+    store: Store, replacement: list[Message]
+) -> None:
+    recent = RecentRequests()
+    await with_summary_requested(store, recent)
+    await send(store, recent, request(NEW_TURN))
+    later = [*NEW_TURN[:-1], *replacement, answer(2), user("question 3"), tokens_left(50, newest=True)]
+
+    prepared = await send(store, recent, request(later))
+
+    assert (prepared.plan_version, prepared.violations) == (1, [])
+    assert thinking_texts(json.loads(prepared.body)) == ["reasoning 2"]  # produced after the plan
 
 
 async def test_undo_takes_effect_on_such_a_turn_too(store: Store) -> None:
@@ -191,6 +226,8 @@ def test_the_validator_checks_a_tool_loop_that_ends_in_a_system_message() -> Non
         ([*NEW_TURN, EFFORT_ONLY], True, None),  # more than one at the end
         ([*MID_LOOP, EFFORT_ONLY], False, 7),
         ([*HISTORY, EFFORT_ONLY], False, None),  # the last turn is the assistant's
+        ([user("search"), SERVER_TOOL_CALL, tokens_left(5)], False, None),  # the API's own tool, still running
+        ([user("list"), tool_call(1), RESULT_AND_TEXT, tokens_left(5)], False, 1),  # still answering the tool
         ([EFFORT_ONLY], False, None),
         ([], False, None),
     ],

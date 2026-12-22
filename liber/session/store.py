@@ -241,10 +241,10 @@ class PlanStateRecord(Base):
     applied_version: Mapped[int]  # used on every request; 0 = the empty plan
     pending_version: Mapped[int | None]
     apply_requested: Mapped[bool]  # the user asked for pending to be applied (§6 break point 1)
-    # Messages in the request where the applied version took effect. Thinking blocks before that
-    # point were produced against other history, so they are stripped (docs/decisions/0012).
+    # Messages up to the user turn where the applied version took effect. Thinking blocks before
+    # that point were produced against other history, so they are stripped (docs/decisions/0012).
     activated_at: Mapped[int | None]
-    # Chain hash of that request's last message: a later request continues the same history only
+    # Chain hash of that user message: a later request continues the same history only
     # if its own chain hash at that position is this one (another branch doesn't).
     activated_hash: Mapped[str | None]
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

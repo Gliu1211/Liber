@@ -43,7 +43,7 @@ import structlog
 
 from liber.model.anthropic import ParsedRequest, RecentRequests, RequestShapeError, parse, render
 from liber.model.items import Item, Kind, OperationKind, Plan
-from liber.model.validate import Violation, validate
+from liber.model.validate import Violation, through_last_turn, validate
 from liber.plan import policy, thinking, versions
 from liber.plan.apply import PlanNotApplicable
 from liber.session.chain import identify
@@ -148,7 +148,10 @@ async def prepare(
         # the empty plan included); not when its edit couldn't be sent. Written before the body is
         # chosen: if the write fails, the except below still sends the client's bytes.
         sent_as_rendered = rendered == reference or to_send is not None
-        activation = (len(messages), parsed.chain_hashes[-1]) if parsed.chain_hashes else None
+        # Where the version takes effect: the user's message, not a system message after it (the
+        # tokens left, say). If the client ever drops or rewrites that one, the point still matches.
+        turn_end = through_last_turn(messages)
+        activation = (turn_end, parsed.chain_hashes[turn_end - 1]) if turn_end else None
         if chosen.takes_effect and identity.session_id and activation and sent_as_rendered:
             await versions.promote_pending(store, identity.session_id, used.number, activation)
         elif needs_activation_point(state, used, messages) and identity.session_id and activation and to_send:

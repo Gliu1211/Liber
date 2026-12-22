@@ -99,17 +99,23 @@ def is_effort_only(message: dict[str, Any]) -> bool:
     return message["role"] == "system" and not message["content"]
 
 
-def last_turn(messages: list[Any]) -> Any:
-    """The last user or assistant message, or None. System messages after it are looked past.
+def through_last_turn(messages: list[Any]) -> int:
+    """How many messages there are up to the last user or assistant one, that one included.
 
     Clients add mid-conversation system messages after the user message that ends a request
     (Claude Code on Opus 4.8 and Sonnet 5: the tokens left, nearly every time). They go out with
     that turn, so what the request is waiting for is still decided by the user message.
     """
-    for message in reversed(messages):
-        if not (isinstance(message, dict) and message.get("role") == "system"):
-            return message
-    return None
+    count = len(messages)
+    while count and isinstance(messages[count - 1], dict) and messages[count - 1].get("role") == "system":
+        count -= 1
+    return count
+
+
+def last_turn(messages: list[Any]) -> Any:
+    """The last user or assistant message, or None. System messages after it are looked past."""
+    count = through_last_turn(messages)
+    return messages[count - 1] if count else None
 
 
 def in_flight_tool_loop_start(messages: list[Any]) -> int | None:

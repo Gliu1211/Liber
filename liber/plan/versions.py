@@ -51,8 +51,8 @@ class PlanState:
     applied: PlanVersion
     pending: PlanVersion | None
     apply_requested: bool
-    activated_at: int | None = None  # messages in the request where `applied` took effect (ADR 0012)
-    activated_hash: str | None = None  # chain hash of that request's last message
+    activated_at: int | None = None  # messages up to the user turn where `applied` took effect (ADR 0012)
+    activated_hash: str | None = None  # chain hash of that user message
 
 
 NO_PLAN = PlanState(applied=EMPTY, pending=None, apply_requested=False)
