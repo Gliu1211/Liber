@@ -1,6 +1,6 @@
 # 0023 — `liber purge`: delete everything, or one session
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-22)
 - Date: 2026-12-05
 - Implements: ARCHITECTURE.md §11 ("A `liber purge` command deletes all stored data")
 

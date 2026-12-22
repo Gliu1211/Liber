@@ -1,6 +1,6 @@
 # 0024 — Cross-chat consults: one chat asks another (`liber_ask_chat`)
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-22)
 - Date: 2026-12-11
 - Builds on: D3 and [ADR 0021](0021-recall-through-mcp.md) (tools through `liber mcp`), D7 and
   [ADR 0018](0018-client-header-and-side-requests.md) / [ADR 0022](0022-deferred-tools-out-of-h0.md)
