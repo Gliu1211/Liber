@@ -5,13 +5,19 @@ summarize, offload, or delete individual items) instead of relying on the client
 auto-compaction. The design lives in [ARCHITECTURE.md](ARCHITECTURE.md); progress is logged in
 [docs/PROGRESS.md](docs/PROGRESS.md).
 
-**Status:** Session 3. Liber forwards every request to the Anthropic API, streams the answer
-back as it arrives, and records each `POST /v1/messages` exchange (token usage, cache reads and
-writes, latency) in a local SQLite database. It also recognises which conversation each
-request belongs to (a tree of sessions and branches), splits it into items (one per content
-block), and checks it against the API's rules. It doesn't edit anything yet: every request
-still goes upstream byte for byte. A Tier 1 eval harness measures all of this offline. Edit
-plans arrive in Session 4.
+**Status:** v1 is complete, and the first v2 features are in. Liber forwards every request to the
+Anthropic API, streams the answer back as it arrives, and records token usage, cache reads and
+writes, and latency in a local SQLite database. A session that has never had a plan take effect
+goes upstream byte for byte. Once one does (when you apply it, or after a break long enough for
+the prompt cache to expire), Liber summarizes, offloads or deletes what the plan names and sends
+the edited request. If Liber fails on a request, your client's own messages are sent instead. You
+make plans in a local dashboard or on the command line, or accept one Liber suggests.
+
+Added since v1: suggested plans, a context meter, recall of offloaded and summarized content
+through Liber's MCP server, questions from one chat to another, and `liber purge` to delete stored
+data. Summaries and questions between chats need `LIBER_WORKER_API_KEY`. Only the Anthropic
+Messages API is supported so far. Known problems and open decisions are in the latest entries of
+[docs/PROGRESS.md](docs/PROGRESS.md).
 
 ## Setup
 
@@ -53,13 +59,15 @@ Any client that speaks the Anthropic Messages API and lets you set a base URL wo
 | Table | One row per |
 |---|---|
 | `requests` | `POST /v1/messages`: usage, latency, and what Liber did (`liber_outcome`, `session_id`, `known_messages`/`new_messages`, `violations`, `overhead_ms`) |
-| `sessions`, `branches`, `chain_nodes` | conversation, path through it, message (by hash: [D7](ARCHITECTURE.md), [ADR 0005](docs/decisions/0005-conversation-identity-details.md)) |
+| `sessions`, `branches`, `chain_nodes` | conversation (with its name, if you gave it one), path through it, message (by hash: [D7](ARCHITECTURE.md), [ADR 0005](docs/decisions/0005-conversation-identity-details.md)) |
 | `items` | content block: role, kind, position, content hash, estimated tokens. Never the content itself. |
 | `plan_versions`, `plans` | a session's edit-plan versions, and which is applied or pending ([ADR 0009](docs/decisions/0009-edit-plans-session-4a.md)) |
-| `content_cache` | content hash → where an offloaded original is kept |
+| `content_cache` | content hash → where an offloaded or summarized original is kept |
+| `exchange_tokens`, `exchange_summaries` | completed exchange: the background worker's exact token count, and its summary and topic ([ADR 0013](docs/decisions/0013-background-worker.md)) |
 
-`liber_outcome` is `rendered` when Liber sent your session's plan applied, `passthrough` when it
-sent your request unchanged (no plan, or an edit it couldn't send: `edit_skipped` says why), or
+`liber_outcome` is `rendered` when Liber sent an edited request (your session's plan applied, or
+after an undo, older thinking left out), `passthrough` when it sent your request unchanged (no
+plan, or an edit it couldn't send: `edit_skipped` says why), or
 `fallback` when Liber stepped aside because something failed. To see fallbacks and why:
 
 ```bash
@@ -124,8 +132,8 @@ of the oldest part of the conversation that keeps the newest turns as they are (
 `LIBER_SUGGEST_KEEP_TOKENS`), covers only what the worker has summarized, and saves enough to be
 worth a cache restart. The session page shows it with its preview and two buttons: apply it
 after your next break, when the prompt cache has expired and applying costs nothing extra, or at
-the next turn. The session list marks chats that have one, and chats past their model's threshold.
-From the command line:
+the next turn. The session list marks chats that have one (it checks the 10 most recently used),
+and chats past their model's threshold. From the command line:
 
 ```bash
 liber plan suggest --session SESSION  # the suggestion and the commands that accept it, or why there's none
@@ -159,7 +167,8 @@ to Claude Code, the model can fetch it back when it turns out to be needed
 claude mcp add liber -- liber mcp
 ```
 
-`liber mcp` serves one read-only tool, `liber_recall`, over stdio. Claude Code starts it when it
+`liber mcp` serves a read-only tool, `liber_recall`, over stdio, next to the two tools for
+[asking another chat](#naming-chats-and-asking-one-from-another). Claude Code starts it when it
 starts. It reads Liber's data directory directly, so the proxy needn't be running for it, and it
 opens no network port. The model passes a handle:
 - an offloaded item's, the 12 characters in its pointer note
@@ -218,8 +227,9 @@ How a consult works:
   - `LIBER_WORKER_API_KEY` where `liber mcp` runs. Liber never uses your client's credentials.
   - `LIBER_RECORD_BODIES` on (the default), since the conversation is rebuilt from what Liber
     recorded.
-- **Cost.** The chat's system prompt and tools are read from the prompt cache, but its
-  conversation is paid again, so a consult costs about one request to that chat.
+- **Cost.** A consult costs about one request to that chat. Its conversation is paid again. Its
+  system prompt and tools are read from the prompt cache only if the cache is still warm and
+  `LIBER_WORKER_API_KEY` shares it with your client's credentials.
 
 ## Configuration
 
@@ -278,8 +288,7 @@ send, through Liber's model functions and its real request path, and writes:
 `make check` runs it, then `scripts/eval_gate.py` compares the results with the committed
 `evals/baseline.json` and fails if any metric got worse than its tolerance allows. Only the owner
 records the baseline, with the Makefile's baseline target, in a dedicated PR that explains the
-new numbers (§12). Until it exists, the gate only warns. To add a session, see
-`tests/fixtures/README.md`.
+new numbers (§12). To add a session, see `tests/fixtures/README.md`.
 
 `uv run python scripts/bench_request_path.py` times the request path beyond what the gate
 checks: p95 and max of each Tier 1 replay run, and a synthetic ~1 MB, 401-message conversation.
@@ -328,7 +337,8 @@ are recorded in [docs/decisions/](docs/decisions/).
 ## Privacy
 
 - Liber binds to `127.0.0.1` by default and sends nothing anywhere except the upstream API the
-  client already uses (the background worker, when it has a key, calls the same upstream).
+  client already uses (with `LIBER_WORKER_API_KEY` set, the background worker and consults call the
+  same upstream).
 - Credential headers are forwarded but never written to the database or logs (tested).
 - Request and response bodies (your conversations, which may include code and secrets) are
   stored locally in `~/.liber/liber.db` unless `LIBER_RECORD_BODIES=false`. Liber creates
@@ -351,12 +361,15 @@ are recorded in [docs/decisions/](docs/decisions/).
     space. A chat that is still in use is recorded again, as a new session, on its next request.
 - Content you choose to edit is kept locally even with body recording off: the originals of
   offloaded items and summarized ranges in `~/.liber/blobs/` (files mode 600, for undo and
-  recall) and summary text in the plan versions. `liber mcp` only reads them, and gives them only
-  to the client that started it.
+  recall) and summary text in the plan versions. Recall only reads them, and gives them only to the
+  client that started `liber mcp`.
 - With `LIBER_WORKER_API_KEY` set, each completed exchange is sent to the summary model on the
   same upstream, and its summary is kept in `liber.db` (also with body recording off). That
   includes code blocks from the assistant's replies that the summarizer chose to keep word for
   word ([ADR 0017](docs/decisions/0017-keep-code-in-summaries.md)).
+- A chat you've named can be asked by your other chats. Each consult sends that chat's
+  conversation, as Liber would send it, to the upstream with `LIBER_WORKER_API_KEY`, and
+  gives the answer to the chat that asked ([ADR 0024](docs/decisions/0024-cross-chat-consults.md)).
 
 ## License
 
