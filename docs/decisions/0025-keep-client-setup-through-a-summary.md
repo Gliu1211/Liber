@@ -65,42 +65,68 @@ label for rules that still apply.
    ```
    - A later summary adds its own `R` and `F` after the earlier ones, so what comes before them
      keeps its bytes (D5).
-   - If the first live turn has its own system message, the kept text goes in front of it in the
-     same message, because two in a row aren't allowed.
-2. **What is kept from the summarized range.**
+   - "First live" means the first user message actually sent, as for frozen blocks today: if a plan
+     deletes the first live exchange, the kept setup goes with the next one.
+   - The system message is always sent as a list of blocks, so its bytes don't depend on how the
+     client wrote it.
+2. **What counts as setup.**
    - **Reminders:** text blocks that are entirely one `<system-reminder>…</system-reminder>`, in
      user messages that open a turn. Reminders next to tool results are left to the summary: they
      are about that step.
-   - **System messages:** all of them, except ones that hold only a token count (outdated by the
-     next one) and ones marked `clear_at` (already gone for the model).
-   - **Settings:** the newest `output_config` wins. An effort-only message has no text, so only its
-     setting is kept.
+   - **System messages:** every block of all of them, except ones that hold only a token count
+     (outdated by the next one), ones marked `clear_at` (already gone for the model), and ones with
+     a field Liber doesn't know.
    - Everything is kept in order and word for word, except `cache_control` markers. Older copies
      stay: Claude Code's own text says a later copy replaces an earlier one.
-   - A system message with a field Liber doesn't know: the plan doesn't apply, and the request goes
-     through unedited and logged.
-3. **Copied from the request, not stored.** The client resends the whole history, so `apply_plan`
-   takes the text from the request itself. It works with `LIBER_RECORD_BODIES=false` and puts no
-   second copy of CLAUDE.md in the database.
-4. **Fixed on the operation.** A summarize operation gets `keeps_setup`, set when the version is
-   created, as `recall_hints` is. Versions made before this keep rendering exactly as they do now
-   (ADR 0004 A2). New versions always have it; there is no setting.
-5. **The tool loop in progress starts after the turn's opening system message.** §5 defines it as
+3. **Decided once, when the version is created.**
+   - A new nullable column on `items`, `setup`, says `reminder`, `system` or `no`. It is filled in
+     when Liber records the message; no text is stored. The database rows hold no text, so without
+     it neither `plan create` nor the estimates could tell what will be kept.
+   - The summarize operation gets `setup_item_ids: tuple[str, ...] | None`. `None` means a version made
+     before this; an empty tuple means a new one with nothing to keep. `apply_plan` copies those
+     blocks from the request, which always holds the whole history. So it works with
+     `LIBER_RECORD_BODIES=false`, and CLAUDE.md isn't stored a second time.
+   - Rows from before this have no value, and Liber only records messages it hasn't seen
+     (`register_new_messages`), so they need their own step: once per chat, the background write that
+     logs a request also fills them in. The request path does no extra work. Until then
+     `plan create` refuses a summary and says to send a message first.
+   - Versions made before this render exactly as they do now (ADR 0004 A2). The next summary in such
+     a chat also keeps the setup lost by its older summaries, the ones with `None`. So these ids may
+     come from any message up to the summary's end, unlike pins. The restored text counts too, so
+     that summary can be refused for not making requests smaller.
+4. **The user still decides.** An item the plan deletes or offloads, before or in the same command,
+   isn't kept. That is how to leave out a large one. A pin on something already kept is ignored,
+   with a note, so it isn't there twice. Once the summary is in effect, the way to remove a kept item
+   is to undo and create the plan again: a later delete inside a summarized range has no effect today.
+5. **Merging into the turn's own system message** (two in a row aren't allowed).
+   - Kept text goes first, then the turn's own blocks, unchanged.
+   - `output_config` is taken whole from the newest message that has one, so the turn's own wins. It is
+     read from the request's own system messages in the summarized range, since a setting isn't an
+     item; ones left out by point 2 don't count. If only a setting is left to keep, the message is
+     effort-only (empty content). Operations with `None` never add one.
+   - If the turn's own message has `clear_at` or a field Liber doesn't know, merging could clear or
+     change the setup, so the plan doesn't apply. The request then takes today's path for a plan that
+     doesn't fit (the next candidate, ending at the empty plan), and `edit_skipped` says why. Claude
+     Code sent no such message in the check.
+6. **The tool loop in progress starts after the turn's opening system message.** §5 defines it as
    the latest assistant turn with tool calls plus its results. `in_flight_tool_loop_start` counts
-   the opening system message as part of it, so today the merged message in point 1 would be
-   refused. The loop itself stays exactly the client's, so hard rule 6 is unchanged.
-6. **Counted.** Kept setup counts toward "a plan must make requests smaller" (§6) and the
-   estimates. `liber plan show` says how much is kept. A pin on something already kept is ignored,
-   with a note, so it isn't there twice.
+   the opening system message as part of it, so today a merged message would be refused. The loop
+   itself stays exactly the client's, so hard rule 6 is unchanged.
+7. **Counted.** Kept setup counts toward "a plan must make requests smaller" (§6) and every
+   estimate. `liber plan show`, suggestions and the dashboard show it as kept, with its
+   size, and `plan show` names any system message left out for a field Liber doesn't know.
 
 **Prototype.** A scratch script applied this layout, with one summary, to the three models' recorded
-chats. Two summaries in a row, `clear_at` and unknown fields weren't tried.
-- With point 5, every request passed the validator, and each request's rendered messages started
+chats. Two summaries in a row, deletes, `clear_at` and unknown fields weren't tried.
+- With point 6, every request passed the validator, and each request's rendered messages started
   with the previous one's, unchanged. Without it, one Opus 5.6 request was refused, as expected.
 - After summarizing two turns, CLAUDE.md and the tool names, `liber_recall` included, were there.
 
 ## Consequences
 - **The user's rules and tools survive a compaction**, with no action from them.
+- **On Opus 4.8 and Sonnet 5 it does nothing until another bug is fixed.** A pending plan never takes
+  effect there, because every turn's first request ends in a system message (PROGRESS, 2026-12-22).
+  That fix is its own PR and should come first.
 - **It costs about 2,400 tokens (Liber's estimate) plus CLAUDE.md** in each request: what the client
   sends today, so never more than without Liber. The system message sits after the summary, so each
   compaction writes it to the cache again: about $0.012 on Opus 5.6.
@@ -118,21 +144,34 @@ chats. Two summaries in a row, `clear_at` and unknown fields weren't tried.
 - **The real API.** The placement follows its documented rules, but a merged system message hasn't
   been sent to it, nor has text next to a `tool_addition` block (Claude Code turns that beta on, but
   sent none in this check). One live request each before release.
+- **Tools the model already loaded.** If Claude Code loads them through blocks inside tool results,
+  summarizing those results may unload them. Their names stay listed, so the model can load them again.
+- **Adding and withdrawing a tool in one message**, which merging can produce if a client uses
+  `tool_addition` and `tool_removal` blocks.
 - **Interactive Claude Code**, which may send more kinds of reminder than `claude -p`.
 - **Whether answers improve.** A Tier 2 task with a rule only in CLAUDE.md, asked about after a
   compaction, would show it. The run needs a key and the owner's go-ahead.
 
 ## Building it (once accepted)
-- **Code:** `model/items.py` (the field), `plan/apply.py` (layout), `model/validate.py` (point 5),
-  `plan/cost.py` (counting), `plan/versions.py` (older versions), `plan/commands.py` (show, pins).
-- **Docs:** ARCHITECTURE.md D8 and §5.
+- **Code:** `session/store.py` and the code that records items (the column), `model/items.py` (the
+  field), `plan/apply.py` (layout), `model/validate.py` (point 6), `plan/cost.py` (counting),
+  `plan/commands.py` (create, show, pins), `plan/suggest.py`, the dashboard, and `evals/tier1.py`,
+  which builds its own summaries.
+- **Docs:** ARCHITECTURE.md D8, §4 and §5.
 - **Tests first:**
   - a CLAUDE.md reminder, the setup message and a later tool change all survive a first and a second
     summary, in order;
-  - a live turn with its own system message gets one merged message;
+  - a live turn with its own system message gets one merged message, also when that turn is the one
+    in progress, mid-loop;
   - token counts and `clear_at` messages are left out, and the newest effort wins;
+  - a deleted or offloaded setup item isn't kept, and a deleted first live exchange doesn't lose it;
   - bytes are stable across requests, and when the client switches between string and block content;
-  - a version made before this renders exactly the same bytes as today;
-  - an unknown field sends the client's request unedited;
+  - a version made before this renders exactly the same bytes and gets no effort message, a new one
+    with nothing to keep behaves as new, and the next summary restores the old one's setup once;
+  - a database without the column opens, and its rows are filled in after the chat's next request;
+  - `clear_at` or an unknown field on the live turn's message: the plan is skipped with a reason; an
+    unknown field inside the summarized range: `plan show` says it was left out;
+  - a plan that no longer makes requests smaller once the setup is counted is refused;
+  - a consult (ADR 0024) whose question becomes the first live user message is valid;
   - undo gives back the client's own messages.
 - Synthetic fixtures only. If Tier 1 numbers move, the baseline update is its own PR (§12).
