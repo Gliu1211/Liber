@@ -777,3 +777,16 @@ Template:
 - Review: independent reviewer run. No must-fix; wording fixes above.
 - Checks: lint, types and the Tier 1 gate pass. `test_the_answer_is_wrapped_with_its_source_and_cost` failed once, while four check processes ran at the same time, then passed on every rerun. Likely a race in the test helper: `a_compacted_chat` takes the last request row written as the chat's latest, and rows are written in the background. Not confirmed, not fixed.
 - Next step: owner decides which of the three to fix, each its own PR. Suggested order: 2, 1, 3.
+
+## 2026-12-22 — ADR 0025 drafted: keep the client's setup through a summary
+- Done: [ADR 0025](decisions/0025-keep-client-setup-through-a-summary.md), **Proposed**, for problem 2 of the previous entry. The owner asked for the draft. No code changed.
+- **The problem is bigger than that entry says:**
+  - Claude Code sends **CLAUDE.md** as a text block in the first user message, so a compaction from the start of a chat loses the user's own rules too. The earlier checks couldn't see this: Claude Code doesn't load CLAUDE.md from a scratchpad folder, which is where they ran.
+  - The setup isn't one message. Later `system` messages add and withdraw tools and skills, so all of them have to be kept, in order.
+- Proposed: reminders stay user text in front of each frozen block; system messages stay one system message right after the first live user message. Prototyped in a scratch script on recorded chats from Opus 5.6, Opus 4.8 and Sonnet 5. Not tried on the real API.
+- **Found on the way (not fixed; owner to decide, its own PR): on Opus 4.8 and Sonnet 5, an applied plan never takes effect.**
+  - Claude Code ends every turn's first request to these models with a `system` message (tokens left, or a tool change). `policy.at_clean_turn_boundary` needs the last message to be the user's, so it is never true and the plan stays pending. Safe, but compaction doesn't work there.
+  - On Opus 5.6 it only delays a plan, on turns where Claude Code announces a change. Other models weren't run for more than one turn.
+  - For the same reason `validate.in_flight_tool_loop_start` finds no loop when a request ends in a system message after tool results, so that check is skipped on those models.
+  - Likely fix: ignore trailing system messages in both functions.
+- Next step: owner reviews ADR 0025. Suggested order after that: the Opus 4.8 and Sonnet 5 fix (small), ADR 0025, prices, then `LIBER_SUMMARY_MODEL`.
