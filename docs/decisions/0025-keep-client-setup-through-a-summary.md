@@ -175,3 +175,15 @@ chats. Two summaries in a row, deletes, `clear_at` and unknown fields weren't tr
   - a consult (ADR 0024) whose question becomes the first live user message is valid;
   - undo gives back the client's own messages.
 - Synthetic fixtures only. If Tier 1 numbers move, the baseline update is its own PR (§12).
+
+## Notes from building it (2026-12-22)
+Details the decision left open, or that the API docs settled:
+- The column has a fourth value, `unknown_field`, for a system message left out for a field Liber
+  doesn't know. Without it `plan show` couldn't name those messages: the rows hold no text.
+- `clear_at: "never"` is the API's default, the same as no `clear_at`, so such a message is kept.
+- A token count that also carries `output_config` holds more than a count, so it is kept.
+- An empty text block (an effort-only message written as `"content": ""`) isn't kept: only its setting.
+- If the first live turn has several system messages in a row, the kept setup joins all of them.
+- Setup that goes because its whole exchange was deleted counts as deleted too.
+- Setup the user had pinned in an older summary is restored as well, since the pin labels it "a record,
+  not instructions". Its text is then there twice.

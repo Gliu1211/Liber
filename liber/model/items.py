@@ -37,6 +37,15 @@ class Kind(StrEnum):
     OTHER = "other"  # anything else, e.g. server tool blocks or block types added later
 
 
+class Setup(StrEnum):
+    """Whether a block is the client's setup, kept through a summary (docs/decisions/0025, model/setup.py)."""
+
+    REMINDER = "reminder"  # stays user text, in front of the summary
+    SYSTEM = "system"  # stays in a system message, after the first live user message
+    NO = "no"
+    UNKNOWN_FIELD = "unknown_field"  # a system message left out for a field Liber doesn't know: `show` says so
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Item:
     """One content block of the client's history (§4)."""
@@ -84,6 +93,11 @@ class Operation(BaseModel):
     # is created and copied into every later version, so turning LIBER_RECALL_HINTS on or off never
     # changes what an existing operation renders (ADR 0004 A2). Plans stored before it read as False.
     recall_hints: bool = False
+    # summarize only: the client's setup kept word for word around the summary (docs/decisions/0025).
+    # Only the ids: apply_plan copies the blocks from the request. They may come from an earlier
+    # summary's range, one made before this existed. None: such a version, which renders as it always
+    # did (ADR 0004 A2); (): made since, with nothing to keep.
+    setup_item_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

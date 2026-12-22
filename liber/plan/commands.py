@@ -28,9 +28,18 @@ from sqlalchemy.orm import Session
 from liber.cache import exchanges
 from liber.config import DEFAULT_PRICING, DEFAULT_SUMMARY_MODEL, ModelPrice
 from liber.model.anthropic import parse
-from liber.model.items import ExchangeSummary, Operation, OperationKind, Plan
+from liber.model.items import ExchangeSummary, Operation, OperationKind, Plan, Setup
+from liber.model.setup import KEPT
 from liber.plan import cost, versions
-from liber.plan.apply import CODE_HEADING, PINNABLE, Pinned, pinned_text, summarize_operation
+from liber.plan.apply import (
+    CODE_HEADING,
+    PINNABLE,
+    Pinned,
+    emptied_exchanges,
+    pinned_text,
+    summarize_operation,
+    with_tool_partners,
+)
 from liber.plan.versions import PlanError
 from liber.session.store import BranchRecord, ChainNode, ItemRecord, RequestRecord, Store
 from liber.worker.summarize import summarizer_id
@@ -137,7 +146,7 @@ async def show(
     for version in (state.applied, state.pending):
         if version is not None and version.number:
             lines.append(f"  version {version.number} (built on {version.parent}):")
-            lines += [f"    {describe_operation(op)}" for op in version.plan.operations]
+            lines += [f"    {line}" for line in describe_version(version, view)]
     if view.estimate is not None:
         lines += describe_estimate(view.estimate, exact_exchanges=view.exact_exchanges)
     lines.append("  msg block role       kind         tokens  id")
@@ -147,11 +156,32 @@ async def show(
     return "\n".join(lines)
 
 
-def describe_operation(operation: Operation) -> str:
-    """One line per operation, for `show` and the dashboard."""
+def describe_version(version: versions.PlanVersion, view: SessionView) -> list[str]:
+    """A plan version's operations, one line each, for `show` and the dashboard; then the system
+    messages its summaries left out because of a field Liber doesn't know (docs/decisions/0025)."""
+    tokens = {item.id: item.tokens for item in cost.with_exact_counts(view.items, view.exchanges, view.exact)}
+    lines = [describe_operation(op, tokens) for op in version.plan.operations]
+    summaries = [op for op in version.plan.operations if op.kind is OperationKind.SUMMARIZE]
+    if any(op.setup_item_ids is not None for op in summaries):
+        covered = {item_id for op in summaries for item_id in op.item_ids}
+        unknown = {i.msg_index for i in view.items if i.id in covered and i.setup == Setup.UNKNOWN_FIELD}
+        if unknown:
+            numbers = ", ".join(str(index) for index in sorted(unknown))
+            lines.append(f"not kept, for a field Liber doesn't know: system message(s) {numbers}")
+    return lines
+
+
+def describe_operation(operation: Operation, tokens: dict[str, int]) -> str:
+    """One line for one operation. `tokens`: the items' tokens, for the size of the kept setup."""
     note = f' — "{operation.note}"' if operation.note else ""
     pins = f", keeping {len(operation.pinned_item_ids)} as is" if operation.pinned_item_ids else ""
-    return f"{operation.kind} {len(operation.item_ids)} item(s){pins}{note}"
+    kept = operation.setup_item_ids or ()
+    setup = f", {describe_setup(len(kept), sum(tokens.get(i, 0) for i in kept))}" if kept else ""
+    return f"{operation.kind} {len(operation.item_ids)} item(s){pins}{setup}{note}"
+
+
+def describe_setup(count: int, tokens: int) -> str:
+    return f"keeping the client's setup (CLAUDE.md, system messages): {count} item(s), about {tokens:,} tokens"
 
 
 def exchange_ends(items: list[ItemRecord]) -> set[int]:
@@ -223,7 +253,15 @@ async def create(
     version = await store.run(
         lambda db: create_now(db, session_id, summarize_through, offload, delete, note, now, writer), immediate=True
     )
-    return f"Created plan version {version.number} (pending). To use it: liber plan apply --session {session_id}"
+    kept_anyway = [item_id for item_id in pin if item_id in cost.kept_setup_ids(version.plan)]
+    ignored = (
+        f" Not pinned, because the client's setup is kept as it is anyway: {', '.join(kept_anyway)}."
+        if kept_anyway
+        else ""
+    )
+    return (
+        f"Created plan version {version.number} (pending).{ignored} To use it: liber plan apply --session {session_id}"
+    )
 
 
 async def create_suggested(
@@ -306,7 +344,7 @@ def checked_operations(
     state = versions.read_state(connection, session_id)
     operations: list[Operation] = []
     if summarize_through is not None:
-        operations.append(summary_through(db, state, items, summarize_through, writer))
+        operations.append(summary_through(db, state, items, summarize_through, writer, offload, delete))
     if offload:
         operations.append(
             Operation(kind=OperationKind.OFFLOAD, item_ids=offload, note=note, recall_hints=writer.recall_hints)
@@ -346,6 +384,11 @@ def refuse_unless_smaller(
             f"request now, {estimate.tokens_after:,} after, thinking not counted), so it isn't worth the "
             "cache restart. "
             + ("Kept code is part of the summary and counted too. " if CODE_HEADING in candidate_text else "")
+            + (
+                "The client's setup (CLAUDE.md, system messages) is kept and counted too. "
+                if any(op.setup_item_ids for op in operations)
+                else ""
+            )
             + "Summarize a longer range, or offload or delete larger items."
         )
 
@@ -371,8 +414,16 @@ class SummaryWriter:
 
 
 def summary_through(
-    db: Session, state: versions.PlanState, items: list[ItemRecord], last: int, writer: SummaryWriter
+    db: Session,
+    state: versions.PlanState,
+    items: list[ItemRecord],
+    last: int,
+    writer: SummaryWriter,
+    offload: tuple[str, ...] = (),
+    delete: tuple[str, ...] = (),
 ) -> Operation:
+    """The summary of the live region through message `last`. `offload`, `delete`: the same command's
+    other edits, since setup the user takes out isn't kept (docs/decisions/0025)."""
     first = live_start(state, items)
     base = state.pending or state.applied
     summaries = [op for op in base.plan.operations if op.kind is OperationKind.SUMMARIZE]
@@ -399,10 +450,61 @@ def summary_through(
     chosen = [exchanges.resolved(written[e.key], e) for e in in_range]  # kept code tied to this occurrence
     if not writer.carry_forward_reasoning:
         chosen = [replace(summary, notes=None) for summary in chosen]  # notes only with the setting on
-    pinned = pinned_items(items, first, last, writer.pin, writer.pin_blocks)
+    setup = setup_to_keep(items, base.plan, first, last, offload, delete)
+    already_kept = set(setup) | cost.kept_setup_ids(base.plan)
+    pins = tuple(item_id for item_id in writer.pin if item_id not in already_kept)  # `create` says so
+    pinned = pinned_items(items, first, last, pins, writer.pin_blocks)
     return summarize_operation(
-        items, first, last, len(summaries) + 1, summaries=chosen, pinned=pinned, recall_hints=writer.recall_hints
+        items,
+        first,
+        last,
+        len(summaries) + 1,
+        summaries=chosen,
+        pinned=pinned,
+        recall_hints=writer.recall_hints,
+        setup_item_ids=setup,
     )
+
+
+def setup_to_keep(
+    items: list[ItemRecord], base: Plan, first: int, last: int, offload: tuple[str, ...], delete: tuple[str, ...]
+) -> tuple[str, ...]:
+    """The client's setup that a new summary of messages first..last keeps (docs/decisions/0025).
+
+    Besides its own range, it restores the setup lost by earlier summaries made before that ADR (even
+    an item the user had pinned there: a pin is labelled a record, not instructions). Left out: what
+    is kept already, and what the user deletes or offloads, in an earlier version or this command.
+    """
+    summaries = [op for op in base.operations if op.kind is OperationKind.SUMMARIZE]
+    lost = {item_id for op in summaries if op.setup_item_ids is None for item_id in op.item_ids}
+    covered = [item for item in items if first <= item.msg_index <= last or item.id in lost]
+    if any(item.setup is None for item in covered):
+        raise PlanError(
+            "not ready: this chat was recorded by an older version of Liber, which didn't note what the "
+            "client's setup is (CLAUDE.md, system messages), so a summary could lose it. Send a message in "
+            "the chat, then try again."
+        )
+    offloads = [op.item_ids for op in base.operations if op.kind is OperationKind.OFFLOAD]
+    deletes = [op.item_ids for op in base.operations if op.kind is OperationKind.DELETE]
+    left_out = {item_id for ids in [*offloads, offload] for item_id in ids}
+    left_out |= deleted_ids(items, [*deletes, delete]) | cost.kept_setup_ids(base)
+    return tuple(item.id for item in covered if item.setup in KEPT and item.id not in left_out)
+
+
+def deleted_ids(items: list[ItemRecord], deletes: list[tuple[str, ...]]) -> set[str]:
+    """Every item these deletions take out, as the request path does it (plan/apply.py): tool pairs
+    go together, and a message left empty takes its whole exchange with it, setup included."""
+    named = {item_id for ids in deletes for item_id in ids}
+    if not named:
+        return set()
+    targets = with_tool_partners([item for item in items if item.id in named], items)
+    removed = {(item.msg_index, item.block_index) for item in targets}
+    block_counts = [0] * (items[-1].msg_index + 1)
+    for item in items:
+        block_counts[item.msg_index] += 1
+    starts = sorted({end + 1 for end in exchange_ends(items)} | {0})
+    messages = emptied_exchanges(removed, block_counts, starts)
+    return {item.id for item in items if (item.msg_index, item.block_index) in removed or item.msg_index in messages}
 
 
 def pinned_items(

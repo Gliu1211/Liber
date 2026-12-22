@@ -79,6 +79,8 @@ class Suggestion:
     )  # the latest request's input, as the API counted it (None: none sent with the applied version)
     threshold: float | None  # the model's threshold share; None when its window isn't known
     window: int | None
+    setup_items: int  # the client's setup it keeps (docs/decisions/0025), and its tokens
+    setup_tokens: int
 
     @property
     def saving(self) -> int:
@@ -156,6 +158,7 @@ def suggest_now(db: Session, session_id: str, rules: SuggestPolicy) -> Suggestio
             f"latest request ({size:,} tokens)"
         )
     window = policy.context_window(model)
+    setup = [item_id for operation in operations for item_id in operation.setup_item_ids or ()]
     return Suggestion(
         session_id=session_id,
         first=first,
@@ -167,6 +170,8 @@ def suggest_now(db: Session, session_id: str, rules: SuggestPolicy) -> Suggestio
         latest_tokens=measured,
         threshold=policy.threshold_for(rules.plan_policy, model) if window is not None else None,
         window=window,
+        setup_items=len(setup),
+        setup_tokens=sum(tokens.get(item_id, 0) for item_id in setup),
     )
 
 
@@ -218,6 +223,8 @@ def describe(suggestion: Suggestion) -> list[str]:
         f"Suggested: summarize messages {suggestion.first}-{suggestion.last} ({suggestion.exchanges} exchange(s)), "
         f"keeping the newest ~{suggestion.kept_tokens:,} tokens as they are."
     ]
+    if suggestion.setup_items:
+        lines.append(f"It's {commands.describe_setup(suggestion.setup_items, suggestion.setup_tokens)}.")
     if suggestion.over_threshold and suggestion.threshold is not None:
         lines.append(f"This chat is past its model's threshold ({suggestion.threshold:.0%} of the context window).")
     lines += [

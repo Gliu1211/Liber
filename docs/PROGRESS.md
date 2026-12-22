@@ -809,3 +809,21 @@ Template:
 - Open (found by the reviewer, older than this change, owner to decide): if the API pauses one of its own tools (`server_tool_use`) inside a client tool loop, no loop is recognised, so a request that doesn't continue from the plan could lose that turn's thinking.
 - **Open: the consult tests sometimes fail when the machine is busy** (once in the earlier session, once here). Cause now confirmed, on `main` too: `tests/test_consult.py` `a_compacted_chat` takes the newest row in `requests` as the chat's latest request, but rows are written in the background and can finish out of order. Delaying the first write by 0.5 s makes it fail every time. Likely fix: `a_chat` waits for pending writes after each turn. Its own PR, if the owner wants it.
 - Next step: build ADR 0025 (accepted).
+
+## 2026-12-22 — ADR 0025 built: the client's setup survives a summary
+- Done: [ADR 0025](decisions/0025-keep-client-setup-through-a-summary.md), on top of the branch `fix/turn-ends-in-system-message` (#38), which it needs and which wasn't merged yet.
+  - `model/setup.py` (new) says which blocks are setup: whole `<system-reminder>` blocks in a user message that opens a turn, and system messages. The answer is stored in the new nullable column `items.setup` when a message is recorded.
+  - `Operation.setup_item_ids` lists what a summary keeps, chosen by `liber plan create` (`commands.setup_to_keep`). `plan/apply.py` copies those blocks from the request: reminders in front of each frozen block, system text in one system message after the first live user message.
+  - Old rows are filled in by the background write that logs a request (`chain.fill_setup`). Until then `create` refuses a summary and says to send a message.
+  - Old versions (`None`) render as before; the next summary restores what they lost, once.
+  - `validate.in_flight_tool_loop_start` now starts after the turn's opening system messages. Two expected values in `tests/test_trailing_system_messages.py` changed for that (7 to 8).
+  - The kept setup is in every estimate, and shown with its size by `plan show`, suggestions and the dashboard.
+  - Tier 1's standard plans keep setup too. Its numbers stay within tolerance; the baseline is untouched.
+- Decisions: small ones the ADR left open are listed at its end ("Notes from building it"). No new ADR.
+- Tests: `tests/test_keep_setup.py`, made-up chats only.
+- **Not checked against the real API:**
+  - a merged system message, and one holding text next to a `tool_addition` block (one live request each before release, as the ADR says);
+  - adding and withdrawing the same tool in one message;
+  - whether tools already loaded stay loaded after a summary;
+  - interactive Claude Code, or a real Claude Code run with this code (the prototype in the ADR was checked against recordings; this build only against made-up chats);
+  - whether answers improve.

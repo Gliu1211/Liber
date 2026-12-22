@@ -30,11 +30,13 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import Connection
+from sqlalchemy import Connection, Table, bindparam, select, update
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
+from liber.model.setup import setup_by_item
 from liber.plan.versions import NO_PLAN, PlanState, read_state_or_no_plan
 from liber.session.store import (
     SQLITE_BUSY_TIMEOUT_MS,
@@ -366,6 +368,8 @@ def register_new_messages(
         }
         for frame in parsed.messages[known:]
     ]
+    new_items = [item for item in parsed.items if item.msg_index >= known]
+    setup = setup_by_item(new_items, [frame.message for frame in parsed.messages])
     items = [
         {
             "id": item.id,
@@ -381,10 +385,35 @@ def register_new_messages(
             "topic": item.topic,
             "tool_use_id": item.tool_use_id,
             "depends_on": item.depends_on,
+            "setup": setup[item.id].value,
             "created_at": now,
         }
-        for item in parsed.items
-        if item.msg_index >= known
+        for item in new_items
     ]
     insert_new(db, ChainNode, nodes)
     insert_new(db, ItemRecord, items)
+
+
+async def fill_setup(store: Store, session_id: str, parsed: "ParsedRequest") -> bool:
+    """Fill in `items.setup` for the request's rows recorded before the column existed (ADR 0025).
+
+    Registration only writes messages it hasn't seen, so those rows would stay empty. Called from the
+    background write that logs a request (app.py), never on the request path. Returns whether the
+    whole session is filled in; if not (another branch has empty rows), a later request may add more.
+    """
+
+    def empty_rows(db: Session) -> set[str]:
+        query = select(ItemRecord.id).where(ItemRecord.session_id == session_id, ItemRecord.setup.is_(None))
+        return set(db.scalars(query))
+
+    empty = await store.run(empty_rows)  # a plain read: the write lock is only taken if there's work
+    if not empty:
+        return True
+    # Whole messages, since one block's answer can depend on the others (tool results next to it).
+    setup = setup_by_item(parsed.items, [frame.message for frame in parsed.messages])
+    rows = [{"row_id": item_id, "value": kind.value} for item_id, kind in setup.items() if item_id in empty]
+    if rows:
+        table = cast(Table, ItemRecord.__table__)
+        fill = update(table).where(table.c.id == bindparam("row_id")).values(setup=bindparam("value"))
+        await store.run(lambda db: db.connection().execute(fill, rows), immediate=True)
+    return len(rows) == len(empty)

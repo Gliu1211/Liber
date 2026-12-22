@@ -221,10 +221,10 @@ def test_the_validator_checks_a_tool_loop_that_ends_in_a_system_message() -> Non
     ("messages", "new_turn", "loop_start"),
     [
         (NEW_TURN, True, None),
-        (MID_LOOP, False, 7),  # right after "question 2"
+        (MID_LOOP, False, 8),  # after "question 2" and the system message sent with it (ADR 0025)
         ([*NEW_TURN[:-1], EFFORT_ONLY], True, None),
         ([*NEW_TURN, EFFORT_ONLY], True, None),  # more than one at the end
-        ([*MID_LOOP, EFFORT_ONLY], False, 7),
+        ([*MID_LOOP, EFFORT_ONLY], False, 8),
         ([*HISTORY, EFFORT_ONLY], False, None),  # the last turn is the assistant's
         ([user("search"), SERVER_TOOL_CALL, tokens_left(5)], False, None),  # the API's own tool, still running
         ([user("list"), tool_call(1), RESULT_AND_TEXT, tokens_left(5)], False, 1),  # still answering the tool
