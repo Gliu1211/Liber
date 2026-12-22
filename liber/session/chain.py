@@ -409,8 +409,10 @@ async def fill_setup(store: Store, session_id: str, parsed: "ParsedRequest") -> 
     empty = await store.run(empty_rows)  # a plain read: the write lock is only taken if there's work
     if not empty:
         return True
+    here = {item.msg_index for item in parsed.items if item.id in empty}
     # Whole messages, since one block's answer can depend on the others (tool results next to it).
-    setup = setup_by_item(parsed.items, [frame.message for frame in parsed.messages])
+    items = [item for item in parsed.items if item.msg_index in here]
+    setup = setup_by_item(items, [frame.message for frame in parsed.messages])
     rows = [{"row_id": item_id, "value": kind.value} for item_id, kind in setup.items() if item_id in empty]
     if rows:
         table = cast(Table, ItemRecord.__table__)

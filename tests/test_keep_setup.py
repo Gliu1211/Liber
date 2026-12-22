@@ -164,6 +164,7 @@ def rendered(messages: list[Message], *operations: Operation) -> list[Message]:
         (user(CLAUDE_MD, "hello"), ["reminder", "no"]),
         (user("hello " + CLAUDE_MD), ["no"]),
         (user(CLAUDE_MD + "and then " + ATTRIBUTION), ["no"]),  # other text between two reminders
+        (user(reminder("Never print </system-reminder> alone.")), ["reminder"]),
         (user(reminder("a rule that quotes <system-reminder>x</system-reminder> tags")), ["reminder"]),
         ({"role": "user", "content": [*RESULT["content"], block(CLAUDE_MD)]}, ["no", "no"]),  # about that step
         ({"role": "assistant", "content": [block(CLAUDE_MD)]}, ["no"]),
@@ -224,6 +225,25 @@ def test_token_counts_and_cleared_messages_are_left_out_and_the_newest_effort_wi
     assert validate(request(result), original=request(chat)) == []
 
 
+def test_the_newest_of_two_settings_in_the_summary_wins() -> None:
+    chat = copy.deepcopy(CHAT)
+    chat[4]["output_config"] = LOW  # after message 1's HIGH; the live turn has none
+
+    assert rendered(chat, summary_of(chat, 0, 5))[1]["output_config"] == LOW
+
+
+async def test_a_token_count_on_the_live_turn_stays_that_turns_own(store: Store) -> None:
+    # Opus 4.8 and Sonnet 5: nearly every user message has one after it, tool results included.
+    turn = [*CHAT[:8], user("question 3"), system([block(COUNT, cache_control={"type": "ephemeral"})])]
+    await compacted(store, turn, 7)
+    opening = await sent(store, turn)
+    later = [*turn[:-1], system(COUNT), CALL, RESULT, system(COUNT)]
+    mid_loop = await sent(store, later)
+
+    assert texts(opening[1]) == texts(mid_loop[1]) == [SETUP, TOOL_CHANGE, COUNT]
+    assert mid_loop[0] == opening[0] and mid_loop[2:] == [CALL, RESULT, system(COUNT)]
+
+
 def test_an_effort_only_message_on_the_live_turn_joins_without_an_empty_block() -> None:
     for content in ("", []):
         chat = [*CHAT[:4], system(content, output_config=LOW), *CHAT[5:]]
@@ -280,16 +300,25 @@ async def test_setup_the_user_removed_is_not_kept(store: Store, edit: str, befor
     assert texts(result[0])[:2] == [ATTRIBUTION, "F1"]
 
 
-async def test_setup_deleted_with_its_whole_exchange_does_not_come_back(store: Store) -> None:
+@pytest.mark.parametrize("before", [True, False], ids=["an earlier version", "the same command"])
+@pytest.mark.parametrize(("deleted", "kept_system"), [(1, [TOOL_CHANGE]), (4, [SETUP]), (2, [SETUP, TOOL_CHANGE])])
+async def test_deleting_a_whole_message_keeps_the_other_setup(
+    store: Store, deleted: int, kept_system: list[str], before: bool
+) -> None:
+    # A system message is one block, so deleting it empties the message. While live, that drops the
+    # whole exchange (§4); it must not cost the user CLAUDE.md once a summary covers it.
     session = await a_session(store, CHAT)
-    await commands.create(store, session, delete=(item_id(CHAT, 2),))  # leaves the answer empty: exchange 0 goes
-    await commands.create(store, session, summarize_through=5)
+    removed: dict[str, Any] = {"delete": (item_id(CHAT, deleted),)}
+    if before:
+        await commands.create(store, session, **removed)
+        removed = {}
+    await commands.create(store, session, summarize_through=5, **removed)
     await commands.apply(store, session)
 
     result = await sent(store, CHAT)
 
-    assert texts(result[0]) == [NEW_CLAUDE_MD, "F1", question(2)]
-    assert result[1]["content"] == [block(TOOL_CHANGE)]
+    assert texts(result[0]) == [CLAUDE_MD, ATTRIBUTION, NEW_CLAUDE_MD, "F1", question(2)]
+    assert texts(result[1]) == kept_system
 
 
 async def test_a_deleted_first_live_exchange_does_not_lose_the_kept_setup(store: Store) -> None:
@@ -355,6 +384,15 @@ def test_a_new_version_with_nothing_to_keep_adds_no_message() -> None:
     assert operation.setup_item_ids == ()
     assert len(result) == 2 and result[1] == chat[3]
     assert Operation.model_validate_json(operation.model_dump_json()).setup_item_ids == ()  # not None
+
+
+def test_a_setting_alone_is_kept_by_a_new_version_only() -> None:
+    chat = [user(question(0)), system([], output_config=LOW), answer(0), user("question 1")]
+    new, old = summary_of(chat, 0, 2), summary_of(chat, 0, 2, keep=False)
+
+    assert new.setup_item_ids == ()
+    assert rendered(chat, new)[1:] == [system([], output_config=LOW)]
+    assert len(rendered(chat, old)) == 1
 
 
 async def test_the_next_summary_restores_an_older_ones_setup_once(store: Store) -> None:

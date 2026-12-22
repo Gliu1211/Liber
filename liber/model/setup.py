@@ -64,17 +64,18 @@ def setup_by_item(items: Iterable[Item], messages: Sequence[dict[str, Any]]) -> 
 def is_reminder(block: dict[str, Any]) -> bool:
     """Is the block's text one reminder from start to end (spaces around it aside)?
 
-    A CLAUDE.md can itself quote the tags, so nested pairs are followed: the block isn't one
-    reminder only if the first tag closes before the end, i.e. other text comes after it.
+    A CLAUDE.md can itself quote the tags, in pairs or alone, and losing it is the worse mistake. So
+    the block is refused only if it clearly holds several reminders: one closes, then another opens.
     """
     text = str(block.get("text") or "").strip() if block.get("type") == "text" else ""
     if not (text.startswith("<system-reminder>") and text.endswith("</system-reminder>")):
         return False
     depth = 0
     for tag in REMINDER_TAG.finditer(text):
-        depth += -1 if tag.group(1) else 1
-        if depth == 0 and tag.end() < len(text):
+        closing = bool(tag.group(1))
+        if not closing and depth <= 0 and tag.start() > 0:
             return False
+        depth += -1 if closing else 1
     return True
 
 

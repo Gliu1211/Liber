@@ -35,10 +35,8 @@ from liber.plan.apply import (
     CODE_HEADING,
     PINNABLE,
     Pinned,
-    emptied_exchanges,
     pinned_text,
     summarize_operation,
-    with_tool_partners,
 )
 from liber.plan.versions import PlanError
 from liber.session.store import BranchRecord, ChainNode, ItemRecord, RequestRecord, Store
@@ -484,27 +482,11 @@ def setup_to_keep(
             "client's setup is (CLAUDE.md, system messages), so a summary could lose it. Send a message in "
             "the chat, then try again."
         )
-    offloads = [op.item_ids for op in base.operations if op.kind is OperationKind.OFFLOAD]
-    deletes = [op.item_ids for op in base.operations if op.kind is OperationKind.DELETE]
-    left_out = {item_id for ids in [*offloads, offload] for item_id in ids}
-    left_out |= deleted_ids(items, [*deletes, delete]) | cost.kept_setup_ids(base)
+    # Only the items named, not what a deletion takes along: deleting one system message empties it,
+    # which drops its whole exchange while it's live, but must not cost the user their CLAUDE.md here.
+    edits = [op for op in base.operations if op.kind in (OperationKind.OFFLOAD, OperationKind.DELETE)]
+    left_out = {item_id for op in edits for item_id in op.item_ids} | {*offload, *delete} | cost.kept_setup_ids(base)
     return tuple(item.id for item in covered if item.setup in KEPT and item.id not in left_out)
-
-
-def deleted_ids(items: list[ItemRecord], deletes: list[tuple[str, ...]]) -> set[str]:
-    """Every item these deletions take out, as the request path does it (plan/apply.py): tool pairs
-    go together, and a message left empty takes its whole exchange with it, setup included."""
-    named = {item_id for ids in deletes for item_id in ids}
-    if not named:
-        return set()
-    targets = with_tool_partners([item for item in items if item.id in named], items)
-    removed = {(item.msg_index, item.block_index) for item in targets}
-    block_counts = [0] * (items[-1].msg_index + 1)
-    for item in items:
-        block_counts[item.msg_index] += 1
-    starts = sorted({end + 1 for end in exchange_ends(items)} | {0})
-    messages = emptied_exchanges(removed, block_counts, starts)
-    return {item.id for item in items if (item.msg_index, item.block_index) in removed or item.msg_index in messages}
 
 
 def pinned_items(

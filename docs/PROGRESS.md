@@ -821,6 +821,9 @@ Template:
   - Tier 1's standard plans keep setup too. Its numbers stay within tolerance; the baseline is untouched.
 - Decisions: small ones the ADR left open are listed at its end ("Notes from building it"). No new ADR.
 - Tests: `tests/test_keep_setup.py`, made-up chats only.
+- Review: independent reviewer run, no hard-rule violation. Fixed, with tests: deleting one system message also dropped CLAUDE.md from the kept setup; a CLAUDE.md quoting a lone closing tag wasn't kept; missing tests for the newest setting, a setting alone, and a token count on the live turn. Filling in old rows now only looks at the messages that need it. Not changed: `cache_control` on a whole system message counts as an unknown field (the API docs don't list it).
+- make check: pass (Tier 1 gate passed, baseline untouched)
+- Next step: owner reviews and merges #37, #38, then this. Then the two live requests before a release, if wanted.
 - **Not checked against the real API:**
   - a merged system message, and one holding text next to a `tool_addition` block (one live request each before release, as the ADR says);
   - adding and withdrawing the same tool in one message;

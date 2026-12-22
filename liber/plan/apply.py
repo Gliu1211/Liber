@@ -33,7 +33,7 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from html import escape
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol
 
 from liber.model.items import ExchangeSummary, Item, KeptCode, Kind, Operation, OperationKind, Plan
 from liber.model.setup import KEPT, has_unknown_field, is_cleared, setting_of, setup_by_item
@@ -61,19 +61,6 @@ class ItemFacts(Protocol):
 
     @property
     def msg_index(self) -> int: ...
-
-
-class PairedItem(Protocol):
-    """What with_tool_partners needs to know about an item (an Item, or a stored ItemRecord)."""
-
-    @property
-    def id(self) -> str: ...
-
-    @property
-    def depends_on(self) -> str | None: ...
-
-
-PairedT = TypeVar("PairedT", bound=PairedItem)
 
 
 def exchange_starts(messages: list[Any]) -> list[int]:
@@ -343,7 +330,7 @@ def apply_plan(parsed: "ParsedRequest", plan: Plan, stale_thinking_before: int =
                 label = operation.note or OFFLOADABLE[item.kind]
                 replaced[position] = offloaded_block(item, label, operation.recall_hints)
 
-    removed_messages = emptied_exchanges(removed, [len(message_blocks) for message_blocks in blocks], starts)
+    removed_messages = emptied_exchanges(removed, blocks, starts)
     messages: list[dict[str, Any]] = []
     for index in range(live_from, len(originals)):
         if index in removed_messages:
@@ -467,7 +454,7 @@ def frozen_region(
     return FrozenRegion(frozen, live_from)
 
 
-def with_tool_partners(targets: list[PairedT], all_items: list[PairedT]) -> list[PairedT]:
+def with_tool_partners(targets: list[Item], all_items: list[Item]) -> list[Item]:
     """Deleting a tool call deletes its result, and the other way round (§4)."""
     chosen = {item.id for item in targets}
     calls_of_chosen_results = {item.depends_on for item in targets if item.depends_on is not None}
@@ -478,13 +465,13 @@ def with_tool_partners(targets: list[PairedT], all_items: list[PairedT]) -> list
     return [item for item in all_items if item.id in chosen]
 
 
-def emptied_exchanges(removed: set[tuple[int, int]], block_counts: list[int], starts: list[int]) -> set[int]:
+def emptied_exchanges(removed: set[tuple[int, int]], blocks: list[list[dict[str, Any]]], starts: list[int]) -> set[int]:
     """Messages to drop: every message of an exchange in which deleting left a message empty (§4)."""
     dropped: set[int] = set()
-    for index, count in enumerate(block_counts):
-        if count and all((index, block_index) in removed for block_index in range(count)):
+    for index, message_blocks in enumerate(blocks):
+        if message_blocks and all((index, block_index) in removed for block_index in range(len(message_blocks))):
             begin = max([start for start in starts if start <= index], default=0)
-            end = min([start for start in starts if start > index], default=len(block_counts))
+            end = min([start for start in starts if start > index], default=len(blocks))
             dropped.update(range(begin, end))
     return dropped
 
