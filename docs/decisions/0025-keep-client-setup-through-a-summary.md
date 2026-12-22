@@ -1,6 +1,6 @@
 # 0025 — Keep the client's setup through a summary
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-22)
 - Date: 2026-12-22
 - Amends: D8 (what sits around the frozen blocks) and §5's validator (where the tool loop in
   progress starts)
