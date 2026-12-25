@@ -137,7 +137,7 @@ async def summarize(client: ModelClient, model: str, exchange: Exchange[Item]) -
         raise ModelReplyRejected("the summary reply doesn't have the asked-for shape")
     topic, summary = plain(topic, TOPIC_MAX_CHARS), plain(summary, SUMMARY_MAX_CHARS)
     if not topic or not summary:
-        raise ModelReplyRejected("the summary reply is empty")
+        raise ModelReplyRejected(f"the summary reply has an empty {'summary' if topic else 'topic'}")
     return ExchangeSummary(topic=topic, summary=summary, kept_code=kept_code(candidates, keep, exchange.first))
 
 

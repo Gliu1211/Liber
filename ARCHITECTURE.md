@@ -210,7 +210,7 @@ Optional v1 auto-rules (off by default, deterministic, no LLM): e.g. "offload to
 A background asyncio task (same process in v1) that processes new items:
 - exact token counts (D9), summaries for candidate ranges, topic labels (D10);
 - writes results to the content-addressed cache;
-- never blocks the request path; failures are retried with backoff and logged.
+- never blocks the request path; failures are retried (outages with backoff, an unusable reply once, ADR 0028) and logged.
 
 ---
 

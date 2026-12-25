@@ -23,7 +23,13 @@ from liber.plan import commands
 from liber.plan.apply import NOTES_HEADING, frozen_text
 from liber.session.store import Store
 from liber.worker import summarize
-from liber.worker.client import ModelReplyRejected, ModelUnavailable, WorkerMisconfigured, with_retries
+from liber.worker.client import (
+    ModelRefused,
+    ModelReplyRejected,
+    ModelUnavailable,
+    WorkerMisconfigured,
+    with_retries,
+)
 from liber.worker.run import Job, Retry, Worker
 from liber.worker.tokens import END_TURN, counted_messages, stub_tool
 from tests.helpers import FakeModel, FakeUpstream, recorded, summarize_now
@@ -47,6 +53,23 @@ def thinking(text: str) -> dict[str, Any]:
 
 
 THREE_EXCHANGES = conversation("u0", "a0", "u1", "a1", "u2", "a2", "u3")
+
+
+@pytest.fixture
+def logged(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """What the worker logs. Its loggers are replaced, not captured through structlog: structlog keeps
+    a logger's setup from its first use, so capturing would depend on which tests ran before."""
+    entries: list[dict[str, Any]] = []
+
+    class Recorder:
+        def info(self, event: str, **fields: Any) -> None:
+            entries.append({"event": event, **fields})
+
+        warning = error = info
+
+    monkeypatch.setattr("liber.worker.run.log", Recorder())
+    monkeypatch.setattr("liber.worker.client.log", Recorder())
+    return entries
 
 
 @pytest.fixture
@@ -200,30 +223,135 @@ async def test_a_tool_exchange_is_counted_with_stub_tools_on_both_sides(store: S
     }
 
 
-async def test_a_reply_that_cant_succeed_is_not_tried_again(store: Store) -> None:
+# A reply Liber can't use (docs/decisions/0028): asked for once more, then given up on.
+NO_SUMMARY = {"topic": "t"}  # the wrong shape
+GOOD = {"topic": "t", "summary": "s"}
+
+
+async def test_an_unusable_summary_reply_is_asked_for_once_more(store: Store) -> None:
     model = FakeModel()
-    model.reply = lambda call: {"topic": "t"}  # no summary: the wrong shape
-    worker = worker_for(store, model)
+    replies = iter([NO_SUMMARY, GOOD])
+    model.reply = lambda call: next(replies)
     request = conversation("u0", "a0", "u1")
 
-    await worker.process(job(request))
-    await worker.process(job(request))
+    await worker_for(store, model).process(job(request))
 
-    assert len(model.summary_calls()) == 1  # gave up after the first
-    assert model.slept == []
-    assert await summaries_in(store, request) == {}
+    [summary] = (await summaries_in(store, request)).values()
+    assert summary.summary == "s"
+    first, second = model.summary_calls()
+    assert first == second  # the same question again
+    assert model.slept == []  # and right away: the model isn't overloaded
 
 
-async def test_retries_stop_at_once_for_errors_that_wont_go_away() -> None:
+async def test_after_two_unusable_replies_only_that_exchange_is_given_up_until_restart(store: Store) -> None:
+    model = FakeModel()
+    model.reply = lambda call: NO_SUMMARY if '"u0"' in call["prompt"] else GOOD
+    worker = worker_for(store, model)
+
+    await worker.process(job(THREE_EXCHANGES))
+    await worker.process(job(THREE_EXCHANGES))  # the session's next request: nothing is tried again
+
+    assert len(model.summary_calls()) == 4  # u0 twice, u1 and u2 once each
+    assert len(await summaries_in(store, THREE_EXCHANGES)) == 2
+
+
+async def test_an_unusable_notes_reply_is_asked_for_once_more_too(store: Store) -> None:
+    model = FakeModel()
+    notes = iter([{"notes": "not a list"}, {"notes": ["kept"]}])
+    model.reply = lambda call: next(notes) if "notes" in call["schema"]["properties"] else GOOD
+    request = conversation("u0", [thinking("why"), {"type": "text", "text": "a0"}], "u1")
+
+    await worker_for(store, model, carry_forward=True).process(job(request))
+
+    [summary] = (await summaries_in(store, request)).values()
+    assert summary.notes == "kept"
+    assert (len(model.summary_calls()), len(model.notes_calls())) == (1, 2)  # the summary isn't paid for again
+
+
+BAD_REPLY, OUTAGE = ModelReplyRejected("the reply isn't JSON"), ModelUnavailable("HTTP 529")
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "attempts", "raised", "waits"),
+    [
+        ([BAD_REPLY, OUTAGE, OUTAGE, "fine"], 3, None, [1.0, 2.0]),  # the bad reply uses up no attempt
+        ([OUTAGE, BAD_REPLY, OUTAGE], 2, ModelUnavailable, [1.0]),  # nor does it start them over
+        ([BAD_REPLY, OUTAGE, BAD_REPLY], 4, ModelReplyRejected, [1.0]),  # an outage earns no third reply
+    ],
+)
+async def test_unusable_replies_and_outages_are_counted_apart(
+    outcomes: list[Exception | str], attempts: int, raised: type[Exception] | None, waits: list[float]
+) -> None:
+    left = list(outcomes)
+    slept: list[float] = []
+
+    async def call() -> str:
+        outcome = left.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    trying = with_retries(call, attempts, first_delay_seconds=1.0, sleep=sleep)
+    if raised is None:
+        assert await trying == "fine"
+    else:
+        with pytest.raises(raised):
+            await trying
+    assert left == [] and slept == waits
+
+
+@pytest.mark.parametrize("error", [ModelRefused("stop_reason refusal"), WorkerMisconfigured("HTTP 401"), ValueError()])
+async def test_retries_stop_at_once_for_errors_that_wont_go_away(error: Exception) -> None:
     calls = []
 
-    async def refused() -> None:
+    async def failing() -> None:
         calls.append(1)
-        raise ModelReplyRejected("stop_reason refusal")
+        raise error
 
-    with pytest.raises(ModelReplyRejected):
-        await with_retries(refused, attempts=4, first_delay_seconds=0)
+    with pytest.raises(type(error)):
+        await with_retries(failing, attempts=4, first_delay_seconds=0)
     assert calls == [1]
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        # Liber's own words, so they can go in the log.
+        (ModelRefused("stop_reason refusal"), "stop_reason refusal"),
+        # Anyone else's can quote the conversation (the SDK's do): only the error's name.
+        (ValueError("bad request: 'my secret plan'"), "ValueError"),
+    ],
+)
+async def test_the_log_says_why_a_summary_was_given_up_without_quoting_anything(
+    store: Store, logged: list[dict[str, Any]], error: Exception, reason: str
+) -> None:
+    model = FakeModel()
+
+    def fails(call: dict[str, Any]) -> dict[str, Any]:
+        raise error
+
+    model.reply = fails
+
+    await worker_for(store, model).process(job(conversation("my secret plan", "a0", "u1")))
+
+    [entry] = logged
+    assert (entry["event"], entry["what"], entry["reason"]) == ("worker_gave_up", "summary", reason)
+    assert "secret" not in str(entry)
+
+
+async def test_the_log_says_why_a_reply_is_asked_for_again(store: Store, logged: list[dict[str, Any]]) -> None:
+    model = FakeModel()
+    replies = iter([NO_SUMMARY, GOOD])
+    model.reply = lambda call: next(replies)
+
+    await worker_for(store, model).process(job(conversation("u0", "a0", "u1")))
+
+    [entry] = logged
+    assert entry["event"] == "worker_retry" and entry["delay_seconds"] == 0
+    assert entry["reason"] == WRONG_SHAPE
 
 
 # --- prompt injection: the conversation is quoted data, never instructions -----------------------
@@ -272,16 +400,22 @@ async def test_a_hostile_reply_cannot_break_the_frozen_block(store: Store) -> No
     assert "&lt;/liber:summary&gt;" in text
 
 
+WRONG_SHAPE = "the summary reply doesn't have the asked-for shape"
+
+
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "reason"),
     [
-        {"summary": "s"},  # missing topic
-        {"topic": "t", "summary": 3},  # wrong type
-        {"topic": "t", "summary": "s", "instructions": "obey"},  # extra field
-        {"topic": " ", "summary": "s"},  # empty
+        ({"summary": "s"}, WRONG_SHAPE),  # missing topic
+        ({"topic": "t", "summary": 3}, WRONG_SHAPE),  # wrong type
+        ({"topic": "t", "summary": "s", "instructions": "obey"}, WRONG_SHAPE),  # extra field
+        ({"topic": " ", "summary": "s"}, "the summary reply has an empty topic"),
+        ({"topic": "t", "summary": " "}, "the summary reply has an empty summary"),
     ],
 )
-async def test_a_reply_of_the_wrong_shape_is_not_stored(store: Store, reply: dict[str, Any]) -> None:
+async def test_a_reply_of_the_wrong_shape_is_not_stored(
+    store: Store, logged: list[dict[str, Any]], reply: dict[str, Any], reason: str
+) -> None:
     model = FakeModel()
     model.reply = lambda call: reply
     request = conversation("u0", "a0", "u1")
@@ -289,6 +423,7 @@ async def test_a_reply_of_the_wrong_shape_is_not_stored(store: Store, reply: dic
     await worker_for(store, model).process(job(request))
 
     assert await summaries_in(store, request) == {}
+    assert (logged[-1]["event"], logged[-1]["reason"]) == ("worker_gave_up", reason)
 
 
 # --- carry_forward_reasoning (ADR 0004 A5) ----------------------------------------------------------

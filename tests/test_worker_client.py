@@ -11,7 +11,13 @@ from liber.cache import exchanges
 from liber.config import DEFAULT_SUMMARY_MODEL
 from liber.model.anthropic import parse
 from liber.plan import cost
-from liber.worker.client import AnthropicModelClient, ModelReplyRejected, ModelUnavailable, WorkerMisconfigured
+from liber.worker.client import (
+    AnthropicModelClient,
+    ModelRefused,
+    ModelReplyRejected,
+    ModelUnavailable,
+    WorkerMisconfigured,
+)
 from liber.worker.summarize import MAX_REPLY_TOKENS, SUMMARY_SCHEMA, summarize
 from liber.worker.tokens import stub_tool
 
@@ -176,19 +182,30 @@ async def test_a_bad_request_is_not_retried() -> None:
 
 
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "reason"),
     [
-        message("", stop_reason="refusal"),
-        message('{"topic"', stop_reason="max_tokens"),
-        message("not json"),
+        (message('{"topic"', stop_reason="max_tokens"), "stop_reason max_tokens"),
+        (message("not json"), "the reply isn't JSON"),
         # Opus/Sonnet 5.6: the output never matched the schema. Docs: discard it, even if it's JSON.
-        message('{"topic": "t", "summary": "s"}', stop_reason="schema_enforcement_failed"),
+        (
+            message('{"topic": "t", "summary": "s"}', stop_reason="schema_enforcement_failed"),
+            "stop_reason schema_enforcement_failed",
+        ),
     ],
 )
-async def test_a_reply_liber_cant_use_is_rejected(reply: dict[str, Any]) -> None:
+async def test_a_reply_liber_cant_use_is_rejected_and_says_why(reply: dict[str, Any], reason: str) -> None:
     client = client_answering(200, reply, [])
 
-    with pytest.raises(ModelReplyRejected):
+    with pytest.raises(ModelReplyRejected) as raised:
+        await client.structured("claude-haiku-5-5", "s", "p", SUMMARY_SCHEMA, 512)
+    assert str(raised.value) == reason
+    assert not isinstance(raised.value, ModelRefused)  # worth asking again (docs/decisions/0028)
+
+
+async def test_a_refusal_is_told_apart_because_asking_again_wont_help() -> None:
+    client = client_answering(200, message("", stop_reason="refusal"), [])
+
+    with pytest.raises(ModelRefused, match="stop_reason refusal"):
         await client.structured("claude-haiku-5-5", "s", "p", SUMMARY_SCHEMA, 512)
 
 

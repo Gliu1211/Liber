@@ -25,8 +25,10 @@ Failures (`with_retries`, `attempt`):
 - a call the model can't take now (rate limits, overload, the network) is tried again after 1,
   2, 4 s; if it still fails, the rest of the job is left for the session's next request, so an
   outage costs one wait per job, not one per exchange;
-- a call that can't succeed for this exchange (a refusal, a reply of the wrong shape, a bad
-  request) isn't tried again for it until the proxy restarts;
+- a reply Liber can't use (cut off, not JSON, the wrong shape) is asked for once more, right away
+  (docs/decisions/0028);
+- a call that can't succeed for this exchange (a second unusable reply, a refusal, a bad request)
+  isn't tried again for it until the proxy restarts;
 - a sign that no call can succeed (a wrong key, no permission, an unknown model) turns the worker
   off until the proxy restarts, with one log line saying why.
 """
@@ -50,7 +52,13 @@ from liber.plan.suggest import SuggestPolicy
 from liber.plan.versions import PlanError
 from liber.session.store import Store
 from liber.worker import summarize
-from liber.worker.client import ModelClient, ModelUnavailable, WorkerMisconfigured, with_retries
+from liber.worker.client import (
+    ModelClient,
+    ModelReplyRejected,
+    ModelUnavailable,
+    WorkerMisconfigured,
+    with_retries,
+)
 from liber.worker.tokens import TokenCounter
 
 log = structlog.get_logger(__name__)
@@ -212,7 +220,10 @@ class Worker:
             if len(self.gave_up) >= MAX_GAVE_UP:
                 self.gave_up.clear()
             self.gave_up.add(failure)
-            log.warning("worker_gave_up", what=what, error=type(exc).__name__, exchange=exchange.key[:12])
+            # A rejected reply's message is Liber's own. Any other error's can quote the conversation
+            # (the SDK's do), so only its name is logged.
+            reason = str(exc) if isinstance(exc, ModelReplyRejected) else type(exc).__name__
+            log.warning("worker_gave_up", what=what, reason=reason, exchange=exchange.key[:12])
         return None
 
     async def count(self, model: str, exchange: Exchange[Item]) -> None:
