@@ -62,6 +62,28 @@ async def test_after_a_checkpoint_the_log_starts_over(store: Store) -> None:
     assert after < 10  # the next write went to the start of the log: it doesn't keep growing
 
 
+async def test_a_queued_request_row_waits_no_longer_in_total_than_one_that_isnt(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rows are written one at a time. With the database locked, each must not wait the full time
+    after the one before it, or a few of them would hold up shutdown for minutes."""
+    timeouts: list[int] = []
+
+    async def locked(work: object, busy_timeout_ms: int = 5000, immediate: bool = False) -> None:
+        timeouts.append(busy_timeout_ms)
+        await asyncio.sleep(0.2)  # the time this row spends waiting for the other writer
+        raise TimeoutError("the database is locked")
+
+    monkeypatch.setattr(store, "run", locked)
+    monkeypatch.setattr("liber.session.store.REQUEST_ROW_TIMEOUT_MS", 300)
+    results = await asyncio.gather(*(store.add_request(record()) for _ in range(3)), return_exceptions=True)
+
+    assert all(isinstance(result, TimeoutError) for result in results)  # a failed row lets the next one in
+    first, second, third = timeouts
+    assert first > second  # what it spent queueing is taken off
+    assert second == third == 100  # never less than the request path's own short wait
+
+
 async def test_checkpoints_keep_running_after_a_failure(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
     third_call = asyncio.Event()

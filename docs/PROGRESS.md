@@ -792,3 +792,58 @@ Template:
 - **Owner decision (2026-12-22): ADR 0025 accepted**, and the Opus 4.8 and Sonnet 5 fix comes first, as its own PR.
 - Review: the reviewer found four must-fix gaps in the first draft (estimates can't see text, merging fields, deleted setup coming back, the rule 6 gap above); all are addressed.
 - Next step: the Opus 4.8 and Sonnet 5 fix (small, and ADR 0025 depends on it there), then building ADR 0025. Still the owner's to decide: prices, then `LIBER_SUMMARY_MODEL`.
+## 2026-12-22 — Model prices corrected
+- Done: problem 1 of the previous entry. Every rate in `DEFAULT_PRICING` was checked against [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing), read 2026-12-22, and the ones that differed were corrected. Only cost estimates change (CLI, dashboard, consults, suggested plans, Tier 2 reports), not what is sent. In dollars per million tokens, input / 5-minute cache write / cache read:
+
+  | Model | Was | Now |
+  | --- | --- | --- |
+  | `claude-opus-5-6` | 5 / 6.25 / 0.50 (Opus 5's) | 4 / 5 / 0.20 |
+  | `claude-sonnet-5-6` | 2 / 2.50 / 0.20 (Sonnet 5's) | 2 / 2.50 / 0.10 |
+  | `claude-fable-5-2` | 10 / 12.50 / 0.25 (Fable 5's entry) | 8 / 10 / 0.20 |
+  | `claude-fable-5` | 10 / 12.50 / 0.25 (Fable 5.1's cache read) | 10 / 12.50 / 1 |
+
+  - The Fable 5 error wasn't in the previous entry. Fable 5.1 keeps 0.25 through its own entry.
+  - The other entries already matched, including both Haiku 5.5 tiers.
+- Tests: `test_default_prices_match_the_published_ones` checks every table entry by full model id, except Haiku 5.5, which has its own test (it replaces the Sonnet 5.5 test and covers the same cases). The four corrected models failed before the change.
+- Decisions: figures only, so no ADR.
+- Not changed (owner to decide):
+  - Models with no price still show none: Mythos 5.x, Haiku 4.5, and the retired Sonnet 4 and 4.5. Published: Mythos 5.2 8 / 10 / 0.20; Mythos 5.1 10 / 12.50 / 0.25; Mythos 5 10 / 12.50 / 1; Haiku 4.5 1 / 1.25 / 0.10.
+  - Opus 4 and 4.1 match the `claude-opus-4` entry (5 / 6.25 / 0.50), but cost 15 / 18.75 / 1.50. Both are retired from the Claude API and remain only on some cloud platforms.
+- Review: independent reviewer run. No must-fix. Its one should-fix is noted in the table's comment: the `claude-fable-5-2` prefix would also match a dated Fable 5 id (`claude-fable-5-2026…`). Anthropic's current ids for these models carry no date.
+- make check: pass (718 tests; Tier 1 gate passed, baseline untouched)
+- Next step: owner reviews the PR. Problems 2 and 3 of the previous entry are still open.
+## 2026-12-22 — Opus and Sonnet 5.5/5.6 can write summaries (ADR 0026, Proposed)
+- Fixes problem 3 of the previous entry. Started by the owner from the project's setup card.
+- **Cause, confirmed** in `worker/client.structured` and in Anthropic's docs (links in the ADR): it sent `thinking: {"type": "disabled"}` to every model. Opus and Sonnet 5.5 and 5.6 (and every Fable and Mythos) answer that with a 400 at every effort, and the worker gives up on the exchange.
+- Done:
+  - `thinking: disabled` goes only to the models documented to accept it (`THINKING_CAN_BE_OFF`, whole ids, snapshot dates ignored). The default, Haiku 5.5, is on the list: its request is unchanged.
+  - Other models, unknown ones included, get no `thinking` field, the same low effort, and 4,000 more `max_tokens`, since thinking counts toward that limit.
+  - A reply stopped with `schema_enforcement_failed` (new on models after 5.5) is rejected, as the docs say to.
+  - `PROMPT_VERSION` not raised, so summaries already written are kept.
+  - README settings table; [ADR 0026](decisions/0026-summary-models-that-always-think.md).
+- Tests (`tests/test_worker_client.py`), written first and seen failing: a summary written through a fake API that enforces the documented rules (400 on disabled thinking, thinking counted toward `max_tokens`) for Opus and Sonnet 5.5 and 5.6, Fable 5.2 and an unknown model; the models that can skip thinking still send `disabled` and the same `max_tokens`; the new stop reason.
+- **Not checked against the real API** (needs a key):
+  - that these models accept the new request, and how good their summaries are;
+  - how much they think at low effort, so whether 4,000 tokens is enough and a call ends within the worker's 60-second timeout;
+  - what it costs.
+- Review: independent reviewer run. No must-fix. Done: the cost of a repeated timeout written into the ADR; a test case for every listed model; README says it's untried live. For the owner, if ADR 0026 is accepted: point ADR 0013 decision 4 ("thinking off") at it.
+- make check: pass (718 tests; Tier 1 unchanged, baseline untouched). After the review only docs and four test cases changed; lint, types and that test file were rerun and pass (722 tests in all).
+- Proposed follow-up (owner to decide): a live run of the worker with `LIBER_SUMMARY_MODEL=claude-sonnet-5-6`.
+- Next step: owner reviews the PR and decides ADR 0026.
+
+## 2026-12-22 — Request rows are saved in order (the flaky consult tests)
+- Done: consult tests failed now and then on a busy machine, also in CI (#41, a README-only change). **The cause was in the product code, not the tests.**
+  - Each `requests` row is saved by its own background task in its own thread, so a slow write could be overtaken by the next turn's and get the higher id.
+  - Consults, `liber plan`, suggested plans, the chat list and the dashboard all take the highest id as a chat's latest request. In real use, a consult could answer from the turn before the last one. The tests hit it because their turns follow each other within milliseconds.
+  - In the tests, the helper summarized the chat as it was one or two turns earlier, and making the plan then failed with "the summaries of messages 0-1 aren't written yet".
+- Fix: `Store.add_request` saves one row at a time, first come, first served. Still in the background after the reply, so no client waits. A row's 5 s wait for a locked database now counts from when it was handed over, so queued rows don't each add 5 s at shutdown.
+- Decision: order the writes, rather than sort by `created_at` in every place that looks for the latest request. One place to get right, and those queries stay as they are. No ADR.
+- Limit, unchanged: the order is the one replies finish in. For requests that overlap, the last to finish counts as the latest.
+- Tests: a slow write before the last turn (row order, and what a consult answers from); time spent queueing. The first two failed before the fix. No retries or longer waits were added, and the helper is unchanged.
+- Measured with 8 busy loops on 4 cores:
+  - quick 6-turn chats: 29 of 641 had rows out of order before, 0 of 635 after;
+  - with the first turn's write slowed by 0.3 s: 18 consult tests fail before, all pass after;
+  - `tests/test_consult.py`, 8 at a time: 1 of 48 runs failed before; 0 of 40 after (24 of them on the final code).
+- Review: independent reviewer run. No must-fix; its should-fix (the wait at shutdown) is fixed above.
+- make check: pass (708 tests; Tier 1 unchanged, baseline untouched)
+- Next step: owner reviews the PR.
