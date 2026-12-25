@@ -18,16 +18,31 @@ class FakeItem:
     tokens: int
 
 
-def test_sonnet_5_5_has_its_own_entry() -> None:
-    sonnet_5_5 = cost.price_for("claude-sonnet-5-5", DEFAULT_PRICING)
-    sonnet_5 = cost.price_for("claude-sonnet-5", DEFAULT_PRICING)
+@pytest.mark.parametrize(
+    ("model", "rates"),
+    [
+        # Input, 5-minute cache write, cache read: https://platform.claude.com/docs/en/about-claude/pricing
+        # (read 2026-12-22). Point releases have their own prices, so each one is checked by its full id.
+        ("claude-fable-5-2", (8.0, 10.0, 0.20)),
+        ("claude-fable-5-1", (10.0, 12.5, 0.25)),
+        ("claude-fable-5", (10.0, 12.5, 1.0)),
+        ("claude-opus-5-6", (4.0, 5.0, 0.20)),
+        ("claude-opus-5-5", (4.0, 5.0, 0.20)),
+        ("claude-opus-5", (5.0, 6.25, 0.50)),
+        ("claude-opus-4-8", (5.0, 6.25, 0.50)),
+        ("claude-opus-4-7", (5.0, 6.25, 0.50)),
+        ("claude-opus-4-6", (5.0, 6.25, 0.50)),
+        ("claude-opus-4-5-20251101", (5.0, 6.25, 0.50)),
+        ("claude-sonnet-5-6", (2.0, 2.5, 0.10)),
+        ("claude-sonnet-5-5", (2.0, 2.5, 0.10)),
+        ("claude-sonnet-5", (2.0, 2.5, 0.20)),
+        ("claude-sonnet-4-6", (3.0, 3.75, 0.30)),
+    ],
+)
+def test_default_prices_match_the_published_ones(model: str, rates: tuple[float, float, float]) -> None:
+    price = cost.price_for(model, DEFAULT_PRICING)
 
-    assert sonnet_5_5 is not None and (sonnet_5_5.input, sonnet_5_5.cache_write, sonnet_5_5.cache_read) == (
-        2.0,
-        2.5,
-        0.10,
-    )
-    assert sonnet_5 is not None and sonnet_5.cache_read == 0.20  # the longest prefix decides
+    assert price is not None and (price.input, price.cache_write, price.cache_read) == rates
 
 
 def test_haiku_5_5_charges_more_above_100k_tokens() -> None:

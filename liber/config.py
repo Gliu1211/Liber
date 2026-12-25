@@ -40,17 +40,22 @@ class ModelPrice(Rates):
         return self
 
 
-# §6: "pricing ratios come from a user-editable config table, not hard-coded claims". Input
-# prices are Anthropic's published ones as of 2026-11-04, as are the cache reads for Fable 5.x
-# and Opus 5.5; Sonnet 5.5 and Haiku 5.5 (both tiers) are as given by the owner on 2026-11-05.
-# The rest are derived from the usual ratios (cache write = 1.25 x input for the 5-minute cache,
-# cache read = 0.1 x input). Check the current price list; LIBER_PRICING (JSON) replaces the
-# whole table. Keys are model id prefixes; the longest matching one is used.
+# §6: "pricing ratios come from a user-editable config table, not hard-coded claims". Every rate is
+# Anthropic's published one as of 2026-12-22 (https://platform.claude.com/docs/en/about-claude/pricing;
+# cache_write is the 5-minute one). Check the current price list; LIBER_PRICING (JSON) replaces the
+# whole table. Keys are model id prefixes; the longest matching one is used, so a point release priced
+# differently from its base model needs its own entry (cache reads aren't always 0.1 x input).
+# ("claude-fable-5-2" would also match a dated "claude-fable-5-2026..."; ids this new carry no date.)
+# "claude-opus-4" is the price of Opus 4.5 to 4.8; Opus 4 and 4.1 cost more, but are retired from the API.
 DEFAULT_PRICING = {
-    "claude-fable-5": ModelPrice(input=10.0, cache_write=12.5, cache_read=0.25),
+    "claude-fable-5-2": ModelPrice(input=8.0, cache_write=10.0, cache_read=0.20),
+    "claude-fable-5-1": ModelPrice(input=10.0, cache_write=12.5, cache_read=0.25),
+    "claude-fable-5": ModelPrice(input=10.0, cache_write=12.5, cache_read=1.0),
+    "claude-opus-5-6": ModelPrice(input=4.0, cache_write=5.0, cache_read=0.20),
     "claude-opus-5-5": ModelPrice(input=4.0, cache_write=5.0, cache_read=0.20),
     "claude-opus-5": ModelPrice(input=5.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4": ModelPrice(input=5.0, cache_write=6.25, cache_read=0.50),
+    "claude-sonnet-5-6": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.10),
     "claude-sonnet-5-5": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.10),
     "claude-sonnet-5": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.20),
     "claude-sonnet-4-6": ModelPrice(input=3.0, cache_write=3.75, cache_read=0.30),
