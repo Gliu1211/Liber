@@ -778,6 +778,20 @@ Template:
 - Checks: lint, types and the Tier 1 gate pass. `test_the_answer_is_wrapped_with_its_source_and_cost` failed once, while four check processes ran at the same time, then passed on every rerun. Likely a race in the test helper: `a_compacted_chat` takes the last request row written as the chat's latest, and rows are written in the background. Not confirmed, not fixed.
 - Next step: owner decides which of the three to fix, each its own PR. Suggested order: 2, 1, 3.
 
+## 2026-12-22 — ADR 0025 drafted: keep the client's setup through a summary
+- Done: [ADR 0025](decisions/0025-keep-client-setup-through-a-summary.md) drafted for problem 2 of the previous entry. The owner asked for the draft. No code changed.
+- **The problem is bigger than that entry says:**
+  - Claude Code sends **CLAUDE.md** as a text block in the first user message, so a compaction from the start of a chat loses the user's own rules too. The earlier checks couldn't see this: Claude Code doesn't load CLAUDE.md from a scratchpad folder, which is where they ran.
+  - The setup isn't one message. Later `system` messages add and withdraw tools and skills, so all of them have to be kept, in order.
+- Proposed: reminders stay user text in front of each frozen block; system messages stay one system message right after the first live user message. Prototyped in a scratch script on recorded chats from Opus 5.6, Opus 4.8 and Sonnet 5. Not tried on the real API.
+- **Found on the way (not fixed; owner to decide, its own PR): on Opus 4.8 and Sonnet 5, a pending plan never takes effect.**
+  - Claude Code ends every turn's first request to these models with a `system` message (tokens left, or a tool change). `policy.at_clean_turn_boundary` needs the last message to be the user's, so it is never true and the plan stays pending. Requests go through unedited, but compaction doesn't work there.
+  - On Opus 5.6 it only delays a plan, on turns where Claude Code announces a change. Other models weren't run for more than one turn.
+  - **A related gap in hard rule 6:** when a request ends in a system message after tool results, `validate.in_flight_tool_loop_start` finds no loop. The validator then skips its loop check, and `policy.stale_thinking_point` can leave out the current loop's own thinking. That needs a plan that already took effect plus a request that doesn't continue from it, such as a branch or a switch of model mid-chat.
+  - Likely fix: ignore trailing system messages in both functions, with a test for `stale_thinking_point` too. Fixing only the first would make the second easier to reach.
+- **Owner decision (2026-12-22): ADR 0025 accepted**, and the Opus 4.8 and Sonnet 5 fix comes first, as its own PR.
+- Review: the reviewer found four must-fix gaps in the first draft (estimates can't see text, merging fields, deleted setup coming back, the rule 6 gap above); all are addressed.
+- Next step: the Opus 4.8 and Sonnet 5 fix (small, and ADR 0025 depends on it there), then building ADR 0025. Still the owner's to decide: prices, then `LIBER_SUMMARY_MODEL`.
 ## 2026-12-22 — Model prices corrected
 - Done: problem 1 of the previous entry. Every rate in `DEFAULT_PRICING` was checked against [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing), read 2026-12-22, and the ones that differed were corrected. Only cost estimates change (CLI, dashboard, consults, suggested plans, Tier 2 reports), not what is sent. In dollars per million tokens, input / 5-minute cache write / cache read:
 
