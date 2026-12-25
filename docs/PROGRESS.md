@@ -913,10 +913,27 @@ Template:
   - It asks for the key when `ANTHROPIC_API_KEY` isn't set, so the key needn't be in a command. The key isn't printed or saved.
 - To run it: `uv run python -m liber.evals.live`. About 10 cents (an estimate from the request sizes), 25 at most.
 - Checked offline only: the whole script, against a stand-in API that applies the documented rules for system messages, tool changes and thinking. Seven situations: all accepted; either request refused; busy once; busy at the end; connection lost mid-reply; last tool result refused. The report was right each time.
-- **Owner to decide: a chat gets stuck if the API rejects its compacted request.** Seen with the stand-in: Liber passes the 400 on, and every later message fails the same way until `liber plan undo`. The documents say how to avoid a rejection, not what to do after one.
-  - Proposed: if the API rejects the first request of a new plan version, use the version before it from the next request on, and say so in `liber plan show` and the dashboard. That needs no extra call on the request path (hard rule 4).
+- **A chat gets stuck if the API rejects its compacted request.** Seen with the stand-in: Liber passes the 400 on, and every later message fails the same way until `liber plan undo`. What Liber should do then has since been decided: ADR 0027, see the next entry (accepted, not built yet).
 - Tests: 14 more, offline. Each new check was seen failing first.
 - Review: independent reviewer run twice, no hard-rule violation. Fixed: the rule check could pass with the reminder lost; the token count could go to the owner's own running Liber (`ANTHROPIC_BASE_URL`); a lost connection or an odd character lost the report; the effort setting wasn't checked; a chat cut off at its last request could still pass.
 - make check: all its parts pass, run side by side: format, lint, types, 831 tests, Tier 1 gate (baseline untouched).
 - **Not checked: the real API.** Adding and withdrawing one tool in the same message isn't in the script either.
 - Next step: owner runs it. The result then goes here and into ADR 0025's "Not verified".
+
+## 2026-12-25 — ADR 0027 drafted: go back when the API rejects a plan
+- Done: [ADR 0027](decisions/0027-go-back-when-the-api-rejects-a-plan.md) drafted, as the owner asked. No code changed.
+- **Owner decision (2026-12-25): ADR 0027 accepted** as written. So Liber makes no second call of its own, and hard rule 4 stays without an exception.
+- Proposed: a plan version is on trial from the moment it takes effect until the API accepts a request that used it. If the API answers with a 400 instead, Liber puts back exactly what was in effect before, then passes the answer on with `x-should-retry: true`, so the client tries again by itself. Liber makes no extra call, so no hard rule changes.
+- What the check showed (offline: Claude Code 2.1.358 and the Python SDK through `liber serve`, against a stand-in API with made-up errors):
+  - Today a rejected plan leaves the chat stuck until `liber plan undo`. For some errors Claude Code rewrites its request instead; the plan is then never used again, while `plan show` still lists it as applied.
+  - `undo` isn't free: it leaves out all reasoning so far, and the prompt cache starts over. So the ADR doesn't simply run it.
+  - In a throwaway copy with the proposal, the SDK and Claude Code (Opus 5.6 and Haiku 4.5) went on without an error. `claude -p` was tried with all three errors on Opus 5.6 and two on Haiku 4.5, the interactive screen with two of the three. Every earlier message was unchanged, except after an error about reasoning: Claude Code then drops its earlier reasoning by itself.
+- Review: independent reviewer run twice, on the first draft and on the rewritten rules. It confirmed the claims about today's behaviour and the numbers. The gaps it found are closed, or named in the ADR:
+  - which requests count (a fallback doesn't, Claude Code's recap does);
+  - a lost database write or two requests at once could have made Liber go back past a reply, which would have left the chat worse off than today;
+  - what happens to an undo or a new plan made in the meantime, and to the version before it.
+- The final rules were tried in the throwaway copy: 25 made-up sequences and the real clients. One more gap came up there: after a failed request, Claude Code sends that message again as one with the next, so Liber must look for a reply and not for the same request.
+- Not checked: the real API and its error texts, and other clients.
+- Open issue / proposed follow-up (owner to decide): **a plan that takes effect on Claude Code's recap costs the chat its earlier reasoning.** The recap after a break is the whole chat plus a prompt (ADR 0018), so a waiting plan can take effect on it. The next real message no longer matches that point, so Liber leaves out all earlier reasoning on every later message, until another plan takes effect. Nothing is rejected and no text is lost. Seen on `main` in an offline replay with a made-up recap: 0 reasoning blocks in each of the next six messages, instead of 0, 1, 2, 3, 4 and 5. A fix changes ADR 0012's rule for which reasoning is stale, so it needs its own ADR.
+- make check: all its parts pass, run side by side: format, lint, types, 817 tests, Tier 1 gate (baseline untouched).
+- Next step: building ADR 0027, as its own PR (not started). Option 4 (Liber sends the original request itself) would also cover clients that never try again; it can be added later, but needs an exception to hard rule 4. Still the owner's to decide: the recap follow-up above.
