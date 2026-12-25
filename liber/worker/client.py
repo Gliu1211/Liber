@@ -8,7 +8,8 @@ the SDK directly; tests pass a fake that never touches the network (hard rule 7)
 - `count_tokens` is POST /v1/messages/count_tokens (checked against the docs on 2026-11-06:
   model-specific, stateless, returns `input_tokens`).
 - `structured` asks for a JSON reply with structured outputs (`output_config.format`), so the
-  reply always has the shape Liber asks for, whatever the conversation text says.
+  reply has the shape Liber asks for, whatever the conversation text says. Thinking is turned off
+  on the models that allow it and left out of the request on the others (docs/decisions/0026).
 
 It uses its own key (LIBER_WORKER_API_KEY), never a client's: Liber passes client credentials
 through and never keeps them (hard rule 2), and the worker runs when no request is in flight.
@@ -17,15 +18,42 @@ The SDK's own retries are off; `with_retries` does it, so the policy is in one v
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, TypeVar
 
 import structlog
-from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic, DefaultAsyncHttpxClient
+from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic, DefaultAsyncHttpxClient, omit
 
 log = structlog.get_logger(__name__)
 
 T = TypeVar("T")
+
+# Models that accept `thinking: {"type": "disabled"}` at low effort (API docs, "Thinking types by
+# model", checked 2026-12-22). Whole ids, not prefixes: "claude-opus-5" accepts it and
+# "claude-opus-5-5" answers 400. A model missing here still works: it just may think a little.
+THINKING_CAN_BE_OFF = frozenset(
+    {
+        "claude-haiku-5-5",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "claude-opus-4-5",
+        "claude-haiku-4-5",
+    }
+)
+SNAPSHOT_DATE = re.compile(r"-\d{8}$")  # "claude-haiku-5-5-20261001" is "claude-haiku-5-5"
+# Added to `max_tokens` when the model may think: thinking counts toward that limit, so without it
+# a reply could be cut off before its JSON is complete. Small, so a call can still end within
+# `timeout_seconds`.
+THINKING_HEADROOM_TOKENS = 4000
+
+# Replies that ended without usable JSON. "schema_enforcement_failed" (models after 5.5): the output
+# never matched the schema, and the docs say to discard it even if it parses.
+UNUSABLE_STOP_REASONS: tuple[str, ...] = ("refusal", "max_tokens", "schema_enforcement_failed")
 
 
 class ModelUnavailable(Exception):
@@ -106,21 +134,23 @@ class AnthropicModelClient:
     async def structured(
         self, model: str, system: str, prompt: str, schema: dict[str, Any], max_tokens: int
     ) -> dict[str, Any]:
+        """See ModelClient. `max_tokens` is for the reply; a model that thinks gets more on top."""
+        thinking_off = can_turn_thinking_off(model)
         try:
             response = await self.sdk.messages.create(
                 model=model,
-                max_tokens=max_tokens,
+                max_tokens=max_tokens if thinking_off else max_tokens + THINKING_HEADROOM_TOKENS,
                 system=system,
                 messages=[{"role": "user", "content": prompt}],
-                # A summary needs no deliberation: no thinking, low effort (cheapest). On Claude
-                # Haiku 5.5, thinking can be off at effort "high" or below.
-                thinking={"type": "disabled"},
+                # A summary needs no deliberation: no thinking where the model allows that, and low
+                # effort (cheapest), which also keeps any thinking short.
+                thinking={"type": "disabled"} if thinking_off else omit,
                 output_config={"effort": "low", "format": {"type": "json_schema", "schema": schema}},
             )
         except Exception as exc:
             raise_if_unavailable(exc)
             raise
-        if response.stop_reason in ("refusal", "max_tokens"):
+        if response.stop_reason in UNUSABLE_STOP_REASONS:
             raise ModelReplyRejected(f"stop_reason {response.stop_reason}")
         text = next((block.text for block in response.content if block.type == "text"), None)
         if text is None:
@@ -132,6 +162,10 @@ class AnthropicModelClient:
         if not isinstance(reply, dict):
             raise ModelReplyRejected("the reply isn't a JSON object")
         return reply
+
+
+def can_turn_thinking_off(model: str) -> bool:
+    return SNAPSHOT_DATE.sub("", model) in THINKING_CAN_BE_OFF
 
 
 def raise_if_unavailable(exc: Exception) -> None:
