@@ -105,6 +105,8 @@ def what_plan_does(plan: Plan, number: int) -> dict[str, str]:
     for operation in plan.operations:
         for item_id in operation.item_ids:
             done[item_id] = f"{verbs.get(operation.kind, operation.kind)} (v{number})"
+    # Last, because a delete made after the summary that keeps an item has no effect on it (ADR 0025).
+    done.update({item_id: f"kept as setup (v{number})" for item_id in cost.kept_setup_ids(plan)})
     return done
 
 
@@ -357,8 +359,7 @@ def plan_lines(view: SessionView) -> list[tuple[int, int, list[str]]]:
     versions = []
     for version in (view.state.applied, view.state.pending):
         if version is not None and version.number:
-            described = [commands.describe_operation(op) for op in version.plan.operations]
-            versions.append((version.number, version.parent, described))
+            versions.append((version.number, version.parent, commands.describe_version(version, view)))
     return versions
 
 

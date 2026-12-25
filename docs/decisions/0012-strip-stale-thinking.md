@@ -42,6 +42,9 @@ its own:
    - **Which requests continue that point:** it is stored with the chain hash of the activating
      request's last message (`plans.activated_hash`). A request whose chain hash at that position
      matches continues the same history, and leaves out the thinking before it.
+     *(Clarified 2026-12-22: both the count and the hash stop at the request's last user message. A
+     `system` message the client adds after it isn't used, so changing or dropping that one later
+     costs no reasoning.)*
    - **Any other request** (another branch, an older request resent, or a version applied in 4a
      before activation points were recorded) leaves out *all* thinking before the tool loop in
      flight. Liber can't tell which rendering that thinking was produced against, and leaving

@@ -21,6 +21,8 @@ where thinking really is billed, its saving isn't shown (a smaller saving per tu
 payback). A `count_tokens` check of one request with and without its thinking would settle it.
 Until then the sizes compare everything else, and the thinking left out is listed on its own.
 
+The client's setup that a summary keeps (docs/decisions/0025) counts like any other item still sent.
+
 Everything is an estimate from the items' token estimates (D9), not from the content, so it
 works from the database alone. Where the worker has an exchange's exact count, its items' estimates
 are scaled to match it (`with_exact_counts`). Prices come from Settings.pricing (config.py), never from here;
@@ -46,6 +48,9 @@ POINTER_NOTE_TOKENS = 45  # about the size of an offload pointer note (plan/appl
 class ItemFacts(Protocol):
     @property
     def id(self) -> str: ...
+
+    @property
+    def role(self) -> str: ...
 
     @property
     def kind(self) -> str: ...
@@ -78,6 +83,7 @@ class CountedItem:
     kind: str
     msg_index: int
     tokens: int
+    role: str = "user"
 
 
 def with_exact_counts(
@@ -102,7 +108,7 @@ def with_exact_counts(
             corrected[item.id] = tokens
             remaining -= tokens
     return [
-        CountedItem(item.id, item.kind, item.msg_index, corrected[item.id]) if item.id in corrected else item
+        CountedItem(item.id, item.kind, item.msg_index, corrected[item.id], item.role) if item.id in corrected else item
         for item in items
     ]
 
@@ -131,7 +137,11 @@ def estimate(
     thinking = {i.id for i in items if i.kind == "thinking"}
     tokens_now = rendered_tokens(items, applied, thinking)
     tokens_after = rendered_tokens(items, pending, thinking)
-    reprocessed = tokens_after - frozen_tokens(applied) if minor else tokens_after
+    # Kept reminders sit between the frozen blocks, so a minor compaction leaves them cached too. Kept
+    # system text comes after the first live user message, so it's written again (docs/decisions/0025).
+    reminders = kept_setup_ids(applied)
+    still_cached = frozen_tokens(applied) + sum(i.tokens for i in items if i.id in reminders and i.role == "user")
+    reprocessed = tokens_after - still_cached if minor else tokens_after
 
     one_time = saving = None
     payback = None
@@ -155,10 +165,17 @@ def estimate(
     )
 
 
+def kept_setup_ids(plan: Plan) -> set[str]:
+    """The client's setup kept by the plan's summaries (docs/decisions/0025)."""
+    return {item_id for op in plan.operations for item_id in op.setup_item_ids or ()}
+
+
 def removed_ids(plan: Plan) -> set[str]:
-    """Items a plan takes out of the history: summarized and deleted ones."""
+    """Items a plan takes out of the history: summarized and deleted ones, but not the kept setup (a
+    delete made after the summary that keeps it has no effect on it)."""
     kinds = (OperationKind.SUMMARIZE, OperationKind.DELETE)
-    return {item_id for op in plan.operations if op.kind in kinds for item_id in op.item_ids}
+    removed = {item_id for op in plan.operations if op.kind in kinds for item_id in op.item_ids}
+    return removed - kept_setup_ids(plan)
 
 
 def frozen_tokens(plan: Plan) -> int:
@@ -171,8 +188,8 @@ def rendered_tokens(items: list[ItemFacts], plan: Plan, uncounted: set[str]) -> 
     `uncounted`: items left out of the count (all thinking, see the module docstring).
     """
     removed = removed_ids(plan) | uncounted
-    offloaded = {
-        item_id for op in plan.operations if op.kind is OperationKind.OFFLOAD for item_id in op.item_ids
-    } - removed
+    offloaded = {item_id for op in plan.operations if op.kind is OperationKind.OFFLOAD for item_id in op.item_ids} - (
+        removed | kept_setup_ids(plan)
+    )
     kept = sum(item.tokens for item in items if item.id not in removed and item.id not in offloaded)
     return kept + POINTER_NOTE_TOKENS * len(offloaded) + frozen_tokens(plan)

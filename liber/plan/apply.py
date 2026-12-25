@@ -7,7 +7,10 @@ order they take effect:
                block: a labelled text block placed at the front of the first live user
                message (D8). Each further summary appends a block (D5), so everything before
                it keeps its exact bytes and the provider's prefix cache still hits. Items the
-               user pinned are copied into the block as they were (docs/decisions/0016).
+               user pinned are copied into the block as they were (docs/decisions/0016). The
+               client's setup in the range (CLAUDE.md, its system messages) is kept in its own
+               role: reminders in front of the block, system text in one system message right
+               after that first live user message (docs/decisions/0025).
     delete     removes items; a tool call takes its result with it and vice versa, and a
                message left empty takes its whole exchange with it.
     offload    replaces an item's content with a pointer note; a tool_result keeps its block
@@ -33,7 +36,9 @@ from html import escape
 from typing import TYPE_CHECKING, Any, Protocol
 
 from liber.model.items import ExchangeSummary, Item, KeptCode, Kind, Operation, OperationKind, Plan
-from liber.model.validate import tool_results_in
+from liber.model.setup import KEPT, has_unknown_field, is_cleared, setting_of, setup_by_item
+from liber.model.validate import is_effort_only, tool_results_in
+from liber.session.chain import without_cache_control
 
 if TYPE_CHECKING:  # only for type hints; anthropic.py imports this module
     from liber.model.anthropic import ParsedRequest
@@ -87,13 +92,16 @@ def summarize_operation(
     summaries: Sequence[ExchangeSummary],
     pinned: Sequence[Pinned] = (),
     recall_hints: bool = False,
+    setup_item_ids: tuple[str, ...] | None = None,
 ) -> Operation:
     """An operation summarizing messages first..last, with its frozen block's text.
 
     `summaries`: the worker's summary of each exchange in the range, oldest first. `pinned`: items
     in the range kept as they were. `recall_hints`: the block names its recall handle and the
-    liber_recall tool (docs/decisions/0021). The text is decided here, once, and stored with the
-    plan version, so every request renders the same bytes for it (ADR 0004 A2).
+    liber_recall tool (docs/decisions/0021). `setup_item_ids`: the client's setup to keep around
+    the block (docs/decisions/0025); None renders none, as before that ADR. The text is decided
+    here, once, and stored with the plan version, so every request renders the same bytes for it
+    (ADR 0004 A2).
     """
     covered = [item for item in items if first <= item.msg_index <= last]
     handle = recall_handle(covered) if recall_hints else None
@@ -104,7 +112,17 @@ def summarize_operation(
         summary=text,
         pinned_item_ids=tuple(p.item_id for p in pinned),
         recall_hints=handle is not None,
+        setup_item_ids=setup_item_ids,
     )
+
+
+def setup_ids(parsed: "ParsedRequest", first: int, last: int) -> tuple[str, ...]:
+    """The setup items in messages first..last of a request: what a new summary of them keeps when
+    nothing in them was deleted or offloaded. For code that builds plans without a database (evals);
+    `liber plan create` works it out from the stored rows (plan/commands.setup_to_keep)."""
+    items = [item for item in parsed.items if first <= item.msg_index <= last]
+    kinds = setup_by_item(items, [frame.message for frame in parsed.messages])
+    return tuple(item.id for item in items if kinds[item.id] in KEPT)
 
 
 RECALL_TOOL = "liber_recall"  # the MCP tool `liber mcp` serves (docs/decisions/0021)
@@ -285,7 +303,9 @@ def apply_plan(parsed: "ParsedRequest", plan: Plan, stale_thinking_before: int =
     starts = exchange_starts(originals)
     current_turn = starts[-1] if starts else 0
 
-    frozen, live_from = frozen_region(plan, items, blocks, starts)
+    region = frozen_region(plan, items, blocks, starts)
+    live_from = region.live_from
+    kept_system, setting = kept_setup_message(plan, items, originals)
 
     removed: set[tuple[int, int]] = set()  # (message, block) positions
     replaced: dict[tuple[int, int], dict[str, Any]] = {}
@@ -322,25 +342,88 @@ def apply_plan(parsed: "ParsedRequest", plan: Plan, stale_thinking_before: int =
         ]
         if not kept and blocks[index]:
             raise PlanNotApplicable(f"leaving out stale thinking would empty messages[{index}]")
-        if not messages and frozen:
-            kept = [{"type": "text", "text": text} for text in frozen] + kept  # D8: new dicts each time
+        if not messages and region.blocks:
+            kept = region.blocks + kept  # D8
         if len(kept) == len(blocks[index]) and all(new is old for new, old in zip(kept, blocks[index], strict=True)):
             messages.append(originals[index])  # untouched: the client's own message, as sent
         else:
             # The message with its keys in the client's order and only its content swapped.
             messages.append({key: (kept if key == "content" else value) for key, value in originals[index].items()})
+    if messages and (kept_system or setting is not None):
+        return with_setup_message(messages, kept_system, setting)
     return messages
+
+
+def kept_setup_message(
+    plan: Plan, items: dict[str, Item], originals: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], Any]:
+    """What the kept system message holds (docs/decisions/0025): its blocks, oldest first, and the
+    newest `output_config` of the summarized range (None if there's none).
+
+    A setting isn't an item, so no operation names it: it's read from the request, up to the end of
+    the newest summary that keeps setup. Summaries from before that ADR never add one.
+    """
+    kept: list[dict[str, Any]] = []
+    end = 0
+    for operation in plan.operations:
+        if operation.kind is OperationKind.SUMMARIZE and operation.setup_item_ids is not None:
+            kept += kept_blocks(operation, items, "system")
+            end = max(items[item_id].msg_index for item_id in operation.item_ids) + 1
+    settings = [setting for message in originals[:end] if (setting := setting_of(message)) is not None]
+    return kept, settings[-1] if settings else None
+
+
+def kept_blocks(operation: Operation, items: dict[str, Item], role: str) -> list[dict[str, Any]]:
+    """The setup blocks a summary keeps from messages of `role`, in conversation order, as the client
+    wrote them. Only cache markers go: the client moves those around, so they'd change the bytes."""
+    chosen = [items[item_id] for item_id in operation.setup_item_ids or () if items[item_id].role == role]
+    chosen.sort(key=lambda item: (item.msg_index, item.block_index))
+    return [without_cache_control(item.block) for item in chosen]
+
+
+def with_setup_message(
+    messages: list[dict[str, Any]], kept: list[dict[str, Any]], setting: Any
+) -> list[dict[str, Any]]:
+    """`messages` with the kept setup in one system message after the first, a user message.
+
+    The API takes a system message only right after a user message and before an assistant one (or
+    last), so the kept blocks join the turn's own system messages if it has any: theirs come last,
+    and so does their setting, being newer. Always a list of blocks, so the bytes don't depend on
+    whether the client wrote a string.
+    """
+    after = 1
+    while after < len(messages) and messages[after]["role"] == "system":
+        own = messages[after]
+        if is_cleared(own) or has_unknown_field(own):
+            why = "is cleared after its turn (clear_at)" if is_cleared(own) else "has a field Liber doesn't know"
+            raise PlanNotApplicable(f"the first live turn's system message {why}, so the kept setup can't join it")
+        if not is_effort_only(own):
+            content = own["content"]
+            kept = kept + ([{"type": "text", "text": content}] if isinstance(content, str) else content)
+        if own.get("output_config") is not None:
+            setting = own["output_config"]
+        after += 1
+    message: dict[str, Any] = {"role": "system", "content": kept}
+    if setting is not None:
+        message["output_config"] = setting
+    return [messages[0], message, *messages[after:]]
+
+
+@dataclass(frozen=True)
+class FrozenRegion:
+    blocks: list[dict[str, Any]]  # each summary's kept reminders, then its frozen block (D8)
+    live_from: int  # index of the first live message
 
 
 def frozen_region(
     plan: Plan, items: dict[str, Item], blocks: list[list[dict[str, Any]]], starts: list[int]
-) -> tuple[list[str], int]:
-    """The frozen blocks' texts, in order, and the index of the first live message.
+) -> FrozenRegion:
+    """What goes in front of the first live user message, and where the live region starts.
 
     Each summary must start where the live region starts and end just before a user message
     that starts a new exchange (§5 compaction boundaries), covering whole messages.
     """
-    texts: list[str] = []
+    frozen: list[dict[str, Any]] = []
     live_from = 0
     for operation in plan.operations:
         if operation.kind is not OperationKind.SUMMARIZE:
@@ -362,9 +445,13 @@ def frozen_region(
             raise PlanNotApplicable("a summary needs its text")
         if not set(operation.pinned_item_ids) <= set(operation.item_ids):
             raise PlanNotApplicable("a summary can only keep items inside its own range")
-        texts.append(operation.summary)
+        # Setup may come from an earlier summary's range (one that didn't keep it), never from later.
+        if any(item_id not in items or items[item_id].msg_index > last for item_id in operation.setup_item_ids or ()):
+            raise PlanNotApplicable("a summary can only keep setup from the messages up to its end")
+        frozen += kept_blocks(operation, items, "user")
+        frozen.append({"type": "text", "text": operation.summary})
         live_from = last + 1
-    return texts, live_from
+    return FrozenRegion(frozen, live_from)
 
 
 def with_tool_partners(targets: list[Item], all_items: list[Item]) -> list[Item]:

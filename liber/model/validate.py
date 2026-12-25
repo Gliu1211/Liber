@@ -99,19 +99,42 @@ def is_effort_only(message: dict[str, Any]) -> bool:
     return message["role"] == "system" and not message["content"]
 
 
+def through_last_turn(messages: list[Any]) -> int:
+    """How many messages there are up to the last user or assistant one, that one included.
+
+    Clients add mid-conversation system messages after the user message that ends a request
+    (Claude Code on Opus 4.8, Sonnet 5 and Haiku 5.5: the tokens left, nearly every time). They go out with
+    that turn, so what the request is waiting for is still decided by the user message.
+    """
+    count = len(messages)
+    while count and isinstance(messages[count - 1], dict) and messages[count - 1].get("role") == "system":
+        count -= 1
+    return count
+
+
+def last_turn(messages: list[Any]) -> Any:
+    """The last user or assistant message, or None. System messages after it are looked past."""
+    count = through_last_turn(messages)
+    return messages[count - 1] if count else None
+
+
 def in_flight_tool_loop_start(messages: list[Any]) -> int | None:
     """Index of the first message of the tool loop in progress, or None if none is in progress.
 
-    A loop is in progress when the last message carries tool results: the model is mid-turn,
-    calling tools. The loop began right after the last user message that *started* an exchange
-    (one with no tool results). Plans must never touch these messages (§5).
+    A loop is in progress when the last turn carries tool results: the model is mid-turn,
+    calling tools. The loop began after the last user message that *started* an exchange (one with
+    no tool results) and the system messages sent with it: those open the turn, and setup kept
+    through a summary may join them (docs/decisions/0025). Plans must never touch the loop (§5).
     """
-    if not messages or not tool_results_in(messages[-1]):
+    if not tool_results_in(last_turn(messages)):
         return None
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         if isinstance(message, dict) and message.get("role") == "user" and not tool_results_in(message):
-            return index + 1
+            start = index + 1
+            while messages[start].get("role") == "system":  # stops at the latest at the tool results
+                start += 1
+            return start
     return 0
 
 

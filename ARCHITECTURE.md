@@ -71,6 +71,11 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 - Frozen blocks are rendered as leading text blocks of the **first user message of the live region**:
   `messages[0] = user: [frozen_1, frozen_2, …, frozen_k, <original first live user content>]`
 - This keeps strict user/assistant alternation without inventing synthetic assistant messages, and appending `frozen_{k+1}` leaves the system prompt and `frozen_1…k` byte-identical (cache still hits up to there).
+- **The client's setup stays, in its own role** ([ADR 0025](docs/decisions/0025-keep-client-setup-through-a-summary.md)). Claude Code puts CLAUDE.md, its environment, skills and tool names inside `messages`, where a chat's first summary would replace them. Each summary's kept reminders (`R`) go right before its frozen block (`F`), and the kept system messages become one system message after the first live user message, joined with that turn's own if it has one:
+  ```
+  messages[0]  user    [R1, F1, R2, F2, …, <original first live user content>]
+  messages[1]  system  [kept system text, oldest first, …, <that turn's own system text>]
+  ```
 - Each frozen block is clearly labeled, e.g. `<liber:summary block="3" covers="msgs 12–40">…</liber:summary>`.
 - Because this edits history, the thinking after the edit point is dropped once per compaction (ADR 0004). Rendering must be byte-identical across requests (A2) so later reasoning stays valid.
 
@@ -123,6 +128,7 @@ Every content unit becomes an `Item`:
 | `tokens` | exact or estimated (flagged) |
 | `topic` | label from the worker, optional |
 | `depends_on` | e.g. a tool_result → its tool_use |
+| `setup` | is it the client's setup, kept through a summary (ADR 0025): reminder, system, no, or unknown_field. In the database only |
 
 ### Operations (per item or contiguous range)
 - **keep** — default.
@@ -133,6 +139,7 @@ Every content unit becomes an `Item`:
     - An item can't be both pinned and offloaded or deleted.
     - The text is read from the session's recorded request bodies and fixed in the plan version, like summary text (byte-identical on every request). It counts toward "a plan must make requests smaller" (§6).
   - **keeping the assistant's code** (ADR 0017): the summarizer picks which code that exists only in the conversation (fenced blocks in the assistant's replies) a later turn would need exactly, and Liber copies those bytes into the frozen block, word for word. Code written to files isn't kept (the model can reread the file), and tool output is never kept this way; it's the user's to pin. Capped per exchange and per range; kept code counts toward §6's rule.
+  - **keeping the client's setup** (ADR 0025), always: text blocks that are one whole `<system-reminder>` in a user message that opens a turn, and system messages. Left out: reminders and system messages that are only a token count (the next one outdates it), and system messages with `clear_at` or with a field Liber doesn't know (`liber plan show` names those). The version stores only the item ids; the blocks are copied from each request, word for word. Setup the user deletes or offloads isn't kept. It counts toward §6's rule. Versions made before it render as they did; the next summary in such a chat restores what they lost.
 - **offload** — content replaced by a pointer note; original stored on disk by hash. For a `tool_result`, keep the block and its `tool_use_id`, replace only its content, so pairing stays valid. Example note:
   `[Liber: offloaded item 3f2a91 — "npm install build log", 4,812 tokens. Stored locally; restore from the Liber dashboard.]`
 - **delete** — remove the item. Deleting half of a tool pair deletes both; a deletion that would leave a message empty removes the message's whole exchange.
@@ -152,7 +159,7 @@ The rendered request must satisfy the Messages API rules. At minimum:
 - First message is from the user; roles alternate.
 - Every `tool_use` in an assistant message has its matching `tool_result` in the following user message, and vice versa.
 - No empty messages or empty content.
-- **Never modify thinking / redacted_thinking blocks**, and never edit the in-flight tool loop (the latest assistant turn with tool calls plus its results). The one exception: once a plan version has taken effect in a session, the thinking blocks produced before that point are stale and are left out as a whole leading run, oldest first (ADR 0012). The validator checks that the thinking sent is exactly the tail of the client's.
+- **Never modify thinking / redacted_thinking blocks**, and never edit the in-flight tool loop (the latest assistant turn with tool calls plus its results; it starts after the system messages sent with the user message that opened the turn, which kept setup may join, ADR 0025). The one exception: once a plan version has taken effect in a session, the thinking blocks produced before that point are stale and are left out as a whole leading run, oldest first (ADR 0012). The validator checks that the thinking sent is exactly the tail of the client's.
 - **Preserved thinking (ADR 0004):** on current models a thinking block is only valid if everything before it is unchanged. Any request Liber edits must carry the `thinking-binding-controls-2026-08-01` beta and `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` (merged into the client's headers and `thinking` fields), unless ADR 0004 A3 says to strip or skip instead. Otherwise forward the original.
 - Preserve the client's `cache_control` markers where their target still exists; drop markers on content that was removed; never exceed the API's maximum number of breakpoints; add one breakpoint at the end of the frozen region when there is room. *(Verify the current breakpoint limit.)*
 
@@ -166,7 +173,7 @@ If validation fails → forward the original request and record the failure.
 
 ## 6. Edit policy and break points
 
-Edits move from pending to applied only at a **break point**, and only when the request ends at a **clean turn boundary**: its latest message is a user turn with no `tool_result` blocks (ADR 0004 A1). Otherwise the plan stays pending until the next clean boundary. The break points are:
+Edits move from pending to applied only at a **break point**, and only when the request ends at a **clean turn boundary**: its latest message is a user turn with no `tool_result` blocks (ADR 0004 A1). System messages after that turn are looked past, here and when finding the in-flight tool loop (§5): Claude Code adds them to the turn they follow. Otherwise the plan stays pending until the next clean boundary. The break points are:
 1. **User clicks Apply** in the dashboard.
 2. **Threshold:** context exceeds a configurable share of the window, set per model (default 70% for 200k windows, 20% for 1M windows). v1 behavior: the dashboard marks the chat and shows the suggested plan; auto-apply is **opt-in**, and creates and applies the suggested plan ([ADR 0020](docs/decisions/0020-suggested-plans.md)).
 3. **Idle:** the session has been idle longer than the provider's cache lifetime (configurable, default 5 minutes) — the cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
@@ -286,6 +293,7 @@ liber/
   model/
     items.py          Item, Operation, Plan models
     anthropic.py      parse() / render() for the Messages API
+    setup.py          which blocks are the client's setup, kept through a summary (ADR 0025)
     validate.py       validity rules (§5)
   session/
     chain.py          canonicalization + hash chain (D7)

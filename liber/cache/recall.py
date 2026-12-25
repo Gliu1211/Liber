@@ -31,7 +31,7 @@ from html import escape
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from liber.cache.blobs import BlobStore
 from liber.model.items import Kind, OperationKind, Plan
@@ -198,7 +198,10 @@ def summarized_range(db: Session, handle: str) -> list[ItemRecord] | None:
             continue
         for operation in plan.operations:
             if operation.kind is OperationKind.SUMMARIZE and any(i.startswith(lowest) for i in operation.item_ids):
-                records = db.scalars(select(ItemRecord).where(ItemRecord.id.in_(operation.item_ids))).all()
+                in_range = select(ItemRecord).where(ItemRecord.id.in_(operation.item_ids))
+                # `setup` isn't read: an older database lacks it until `liber serve` starts, and recall
+                # never changes the database.
+                records = db.scalars(in_range.options(defer(ItemRecord.setup))).all()
                 return sorted(records, key=lambda record: (record.msg_index, record.block_index))
     return None
 
