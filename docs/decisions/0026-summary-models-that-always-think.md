@@ -1,4 +1,4 @@
-# 0025 — Summary models that always think
+# 0026 — Summary models that always think
 
 - Status: Proposed
 - Date: 2026-12-22
