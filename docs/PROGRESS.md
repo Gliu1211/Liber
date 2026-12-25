@@ -905,6 +905,7 @@ Template:
 
 ## 2026-12-25 — ADR 0027 drafted: go back when the API rejects a plan
 - Done: [ADR 0027](decisions/0027-go-back-when-the-api-rejects-a-plan.md) drafted, as the owner asked. No code changed.
+- **Owner decision (2026-12-25): ADR 0027 accepted** as written. So Liber makes no second call of its own, and hard rule 4 stays without an exception.
 - Proposed: a plan version is on trial from the moment it takes effect until the API accepts a request that used it. If the API answers with a 400 instead, Liber puts back exactly what was in effect before, then passes the answer on with `x-should-retry: true`, so the client tries again by itself. Liber makes no extra call, so no hard rule changes.
 - What the check showed (offline: Claude Code 2.1.358 and the Python SDK through `liber serve`, against a stand-in API with made-up errors):
   - Today a rejected plan leaves the chat stuck until `liber plan undo`. For some errors Claude Code rewrites its request instead; the plan is then never used again, while `plan show` still lists it as applied.
@@ -918,4 +919,4 @@ Template:
 - Not checked: the real API and its error texts, and other clients.
 - Open issue / proposed follow-up (owner to decide): **a plan that takes effect on Claude Code's recap costs the chat its earlier reasoning.** The recap after a break is the whole chat plus a prompt (ADR 0018), so a waiting plan can take effect on it. The next real message no longer matches that point, so Liber leaves out all earlier reasoning on every later message, until another plan takes effect. Nothing is rejected and no text is lost. Seen on `main` in an offline replay with a made-up recap: 0 reasoning blocks in each of the next six messages, instead of 0, 1, 2, 3, 4 and 5. A fix changes ADR 0012's rule for which reasoning is stale, so it needs its own ADR.
 - make check: all its parts pass, run side by side: format, lint, types, 817 tests, Tier 1 gate (baseline untouched).
-- Next step: the owner decides on ADR 0027; building it is its own PR. The other way (Liber sends the original request itself) would also cover clients that never try again, but needs an exception to hard rule 4.
+- Next step: building ADR 0027, as its own PR (not started). Option 4 (Liber sends the original request itself) would also cover clients that never try again; it can be added later, but needs an exception to hard rule 4. Still the owner's to decide: the recap follow-up above.

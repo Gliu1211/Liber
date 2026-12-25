@@ -1,6 +1,6 @@
 # 0027 — Go back when the API rejects a plan
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-25)
 - Date: 2026-12-25
 - Adds to: ARCHITECTURE.md §3 (what Liber does when the API answers), §4 "Edit plans" and §6. No hard
   rule changes.
