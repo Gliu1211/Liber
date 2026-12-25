@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import text
 
 from liber import app as app_module
 from liber import pipeline
@@ -280,6 +281,18 @@ async def test_any_message_of_the_range_finds_it(store: Store, blobs: BlobStore)
     await applied(store, blobs, request, summarize_operation(parsed.items, 0, 9, 1, fixture_summaries(1)))
 
     recalled = await recall(store, blobs, handle_of_range(parsed, 5))
+
+    assert not recalled.is_error and "[message 0, user]" in recalled.text
+
+
+async def test_a_range_is_found_before_an_older_database_is_upgraded(store: Store, blobs: BlobStore) -> None:
+    # `liber mcp` only reads: until `liber serve` adds the newer column (ADR 0025), it isn't there.
+    request = long_request()
+    parsed = parse(request)
+    await applied(store, blobs, request, summarize_operation(parsed.items, 0, 9, 1, fixture_summaries(1)))
+    await store.run(lambda db: db.execute(text("ALTER TABLE items DROP COLUMN setup")))
+
+    recalled = await recall(store, blobs, handle_of_range(parsed, 9))
 
     assert not recalled.is_error and "[message 0, user]" in recalled.text
 

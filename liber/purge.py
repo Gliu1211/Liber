@@ -30,7 +30,7 @@ from typing import Any, cast
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from liber.cache import exchanges
 from liber.cache.blobs import HASH, BlobStore
@@ -186,6 +186,8 @@ def session_data(db: Session, session_id: str) -> SessionData:
             select(ItemRecord)
             .where(ItemRecord.session_id == session_id)
             .order_by(ItemRecord.msg_index, ItemRecord.block_index)
+            # Not read: an older database only gets this column once something is deleted (cli.py).
+            .options(defer(ItemRecord.setup))
         )
     )
     hashes = {item.content_hash for item in items}

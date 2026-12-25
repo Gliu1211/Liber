@@ -388,6 +388,19 @@ def test_purge_one_session_from_the_command_line(settings: Settings, capsys: pyt
     assert "no session" in capsys.readouterr().out
 
 
+def test_a_session_can_be_purged_before_an_older_database_is_upgraded(
+    settings: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Saying what will go only reads: until something is deleted, a newer column (ADR 0025) isn't there.
+    session = seed(settings)
+    with sqlite3.connect(settings.db_path) as connection:
+        connection.execute("ALTER TABLE items DROP COLUMN setup")
+
+    code = run_cli("--session", session, "--yes")
+
+    assert (code, f"Deleted session {session}" in capsys.readouterr().out) == (0, True)
+
+
 @pytest.fixture
 def listening(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Something answering on Liber's port, as a running `liber serve` would."""
