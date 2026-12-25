@@ -902,3 +902,21 @@ Template:
 - Not checked: the real API; interactive Claude Code; whether answers improve.
 - make check: all its parts pass, run side by side: format, lint, types, 817 tests, Tier 1 gate (baseline untouched).
 - Next step: owner reviews and merges #38. Before a release, the two live requests ADR 0025 asks for.
+
+## 2026-12-25 — The live check covers ADR 0025's two requests; it still has to be run
+- The owner asked to run the live checks. A cloud session can't: it has no API key, and a saved network secret doesn't work for Anthropic's own hosts. So `liber/evals/live.py`, the script the owner ran on 2026-11-06, now makes both requests from the owner's computer.
+- Done:
+  - The chat is laid out like Claude Code's: a rule in a `<system-reminder>`, a system message with an effort setting, and one with **text next to a `tool_addition` block**. The first turn after the summary has a system message of its own, so Liber has to send a **merged system message**.
+  - New checks: Liber sent the rule and exactly the merged message ADR 0025 describes; the API accepted it; the rule is still followed; a tool that only the kept `tool_addition` block makes available can still be called; the chat got to its end.
+  - Whatever stops the chat, the report still prints, with the API's own words for a rejected request. A busy API (429, 5xx) no longer counts as a rejection.
+  - It uses Sonnet 5.6 by default: the 5.6 models reject thinking whose history changed on every account, so they're the strictest test. Same price as Sonnet 5.5.
+  - It asks for the key when `ANTHROPIC_API_KEY` isn't set, so the key needn't be in a command. The key isn't printed or saved.
+- To run it: `uv run python -m liber.evals.live`. About 10 cents (an estimate from the request sizes), 25 at most.
+- Checked offline only: the whole script, against a stand-in API that applies the documented rules for system messages, tool changes and thinking. Seven situations: all accepted; either request refused; busy once; busy at the end; connection lost mid-reply; last tool result refused. The report was right each time.
+- **Owner to decide: a chat gets stuck if the API rejects its compacted request.** Seen with the stand-in: Liber passes the 400 on, and every later message fails the same way until `liber plan undo`. The documents say how to avoid a rejection, not what to do after one.
+  - Proposed: if the API rejects the first request of a new plan version, use the version before it from the next request on, and say so in `liber plan show` and the dashboard. That needs no extra call on the request path (hard rule 4).
+- Tests: 14 more, offline. Each new check was seen failing first.
+- Review: independent reviewer run twice, no hard-rule violation. Fixed: the rule check could pass with the reminder lost; the token count could go to the owner's own running Liber (`ANTHROPIC_BASE_URL`); a lost connection or an odd character lost the report; the effort setting wasn't checked; a chat cut off at its last request could still pass.
+- make check: all its parts pass, run side by side: format, lint, types, 831 tests, Tier 1 gate (baseline untouched).
+- **Not checked: the real API.** Adding and withdrawing one tool in the same message isn't in the script either.
+- Next step: owner runs it. The result then goes here and into ADR 0025's "Not verified".
