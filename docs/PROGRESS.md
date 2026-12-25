@@ -778,6 +778,26 @@ Template:
 - Checks: lint, types and the Tier 1 gate pass. `test_the_answer_is_wrapped_with_its_source_and_cost` failed once, while four check processes ran at the same time, then passed on every rerun. Likely a race in the test helper: `a_compacted_chat` takes the last request row written as the chat's latest, and rows are written in the background. Not confirmed, not fixed.
 - Next step: owner decides which of the three to fix, each its own PR. Suggested order: 2, 1, 3.
 
+## 2026-12-22 — Model prices corrected
+- Done: problem 1 of the previous entry. Every rate in `DEFAULT_PRICING` was checked against [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing), read 2026-12-22, and the ones that differed were corrected. Only cost estimates change (CLI, dashboard, consults, suggested plans, Tier 2 reports), not what is sent. In dollars per million tokens, input / 5-minute cache write / cache read:
+
+  | Model | Was | Now |
+  | --- | --- | --- |
+  | `claude-opus-5-6` | 5 / 6.25 / 0.50 (Opus 5's) | 4 / 5 / 0.20 |
+  | `claude-sonnet-5-6` | 2 / 2.50 / 0.20 (Sonnet 5's) | 2 / 2.50 / 0.10 |
+  | `claude-fable-5-2` | 10 / 12.50 / 0.25 (Fable 5's entry) | 8 / 10 / 0.20 |
+  | `claude-fable-5` | 10 / 12.50 / 0.25 (Fable 5.1's cache read) | 10 / 12.50 / 1 |
+
+  - The Fable 5 error wasn't in the previous entry. Fable 5.1 keeps 0.25 through its own entry.
+  - The other entries already matched, including both Haiku 5.5 tiers.
+- Tests: `test_default_prices_match_the_published_ones` checks every table entry by full model id, except Haiku 5.5, which has its own test (it replaces the Sonnet 5.5 test and covers the same cases). The four corrected models failed before the change.
+- Decisions: figures only, so no ADR.
+- Not changed (owner to decide):
+  - Models with no price still show none: Mythos 5.x, Haiku 4.5, and the retired Sonnet 4 and 4.5. Published: Mythos 5.2 8 / 10 / 0.20; Mythos 5.1 10 / 12.50 / 0.25; Mythos 5 10 / 12.50 / 1; Haiku 4.5 1 / 1.25 / 0.10.
+  - Opus 4 and 4.1 match the `claude-opus-4` entry (5 / 6.25 / 0.50), but cost 15 / 18.75 / 1.50. Both are retired from the Claude API and remain only on some cloud platforms.
+- Review: independent reviewer run. No must-fix. Its one should-fix is noted in the table's comment: the `claude-fable-5-2` prefix would also match a dated Fable 5 id (`claude-fable-5-2026…`). Anthropic's current ids for these models carry no date.
+- make check: pass (718 tests; Tier 1 gate passed, baseline untouched)
+- Next step: owner reviews the PR. Problems 2 and 3 of the previous entry are still open.
 ## 2026-12-22 — Opus and Sonnet 5.5/5.6 can write summaries (ADR 0026, Proposed)
 - Fixes problem 3 of the previous entry. Started by the owner from the project's setup card.
 - **Cause, confirmed** in `worker/client.structured` and in Anthropic's docs (links in the ADR): it sent `thinking: {"type": "disabled"}` to every model. Opus and Sonnet 5.5 and 5.6 (and every Fable and Mythos) answer that with a 400 at every effort, and the worker gives up on the exchange.
