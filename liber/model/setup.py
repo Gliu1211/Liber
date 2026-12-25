@@ -5,11 +5,14 @@ inside `messages`, at the start of a chat, where the first summary would replace
 count as setup:
 
 - **reminders**: text blocks that are entirely one `<system-reminder>…</system-reminder>`, in a
-  user message that opens a turn (CLAUDE.md is one). Reminders next to tool results are about that
-  step, so they are left to the summary.
-- **system messages** inside `messages`: every block, unless the message holds only a token count
-  (the next one outdates it), is cleared by the API after its turn (`clear_at`), or has a field
-  Liber doesn't know, which copying its blocks into another message could lose or change.
+  user message that opens a turn (CLAUDE.md is one), unless it's a token count (the next one
+  outdates it). Reminders next to tool results are about that step, so they are left to the summary.
+- **system messages** inside `messages`: every block, unless the message holds only a token count, is
+  cleared by the API after its turn (`clear_at`), or has a field Liber doesn't know, which copying
+  its blocks into another message could lose or change.
+
+Which of the two Claude Code uses depends on the model: on Haiku 4.5 and Opus 4.7 everything is a
+reminder in the user message; on newer ones most of it is system messages (2.1.358, 2026-12-25).
 
 The answer is stored per item when Liber records the message (session/chain.py): the database holds
 no text, so nothing could work it out later. plan/apply.py places the kept blocks.
@@ -26,7 +29,9 @@ from liber.model.validate import tool_results_in
 
 KNOWN_SYSTEM_FIELDS = {"role", "content", "output_config", "clear_at"}
 REMINDER_TAG = re.compile(r"<(/?)system-reminder>")
-TOKEN_COUNT = re.compile(r"\s*<total_tokens>[^<]*</total_tokens>\s*")
+# The tokens left, which Claude Code sends every turn: bare on some models, as a reminder on others.
+COUNT = r"<total_tokens>[^<]*</total_tokens>"
+TOKEN_COUNT = re.compile(rf"\s*(?:{COUNT}|<system-reminder>\s*{COUNT}\s*</system-reminder>)\s*")
 KEPT = (Setup.REMINDER, Setup.SYSTEM)
 
 
@@ -36,13 +41,13 @@ def setup_of_blocks(message: dict[str, Any], blocks: Sequence[dict[str, Any]]) -
     if role == "system":
         if has_unknown_field(message):
             return [Setup.UNKNOWN_FIELD] * len(blocks)
-        if is_cleared(message) or is_token_count(message, blocks):
+        if is_cleared(message) or holds_only_counts(message, blocks):
             return [Setup.NO] * len(blocks)
         # An empty text block (an effort-only message written as "content": "") says nothing, and
         # the API rejects one inside a message with other content.
         return [Setup.NO if is_blank(block) else Setup.SYSTEM for block in blocks]
     if role == "user" and not tool_results_in(message):
-        return [Setup.REMINDER if is_reminder(block) else Setup.NO for block in blocks]
+        return [Setup.REMINDER if is_reminder(block) and not is_token_count(block) else Setup.NO for block in blocks]
     return [Setup.NO] * len(blocks)
 
 
@@ -79,13 +84,13 @@ def is_reminder(block: dict[str, Any]) -> bool:
     return True
 
 
-def is_token_count(message: dict[str, Any], blocks: Sequence[dict[str, Any]]) -> bool:
-    """Does the message hold only a token count? One that also changes a setting holds more."""
-    return (
-        bool(blocks)
-        and message.get("output_config") is None
-        and all(block.get("type") == "text" and TOKEN_COUNT.fullmatch(str(block.get("text") or "")) for block in blocks)
-    )
+def holds_only_counts(message: dict[str, Any], blocks: Sequence[dict[str, Any]]) -> bool:
+    """Is a token count all the message says? One that also changes a setting says more."""
+    return bool(blocks) and message.get("output_config") is None and all(is_token_count(block) for block in blocks)
+
+
+def is_token_count(block: dict[str, Any]) -> bool:
+    return block.get("type") == "text" and TOKEN_COUNT.fullmatch(str(block.get("text") or "")) is not None
 
 
 def is_blank(block: dict[str, Any]) -> bool:

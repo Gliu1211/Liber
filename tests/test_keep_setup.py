@@ -166,10 +166,14 @@ def rendered(messages: list[Message], *operations: Operation) -> list[Message]:
         (user(CLAUDE_MD + "and then " + ATTRIBUTION), ["no"]),  # other text between two reminders
         (user(reminder("Never print </system-reminder> alone.")), ["reminder"]),
         (user(reminder("a rule that quotes <system-reminder>x</system-reminder> tags")), ["reminder"]),
+        # Haiku 4.5 and Opus 4.7: everything is a reminder in the user message, a new count each turn too
+        (user(reminder(SETUP), reminder(COUNT), CLAUDE_MD, "hello"), ["reminder", "no", "reminder", "no"]),
         ({"role": "user", "content": [*RESULT["content"], block(CLAUDE_MD)]}, ["no", "no"]),  # about that step
         ({"role": "assistant", "content": [block(CLAUDE_MD)]}, ["no"]),
         (system([block(SETUP), {"type": "tool_addition", "tool": {}}]), ["system", "system"]),
         (system([block(COUNT)]), ["no"]),
+        (system([block(reminder(COUNT))]), ["no"]),  # how Claude Code writes it on Sonnet 5
+        (system([block(reminder(SETUP))]), ["system"]),  # and its setup there
         (system([block(COUNT)], output_config=LOW), ["system"]),  # not only a count
         (system([block(SETUP), block(COUNT)]), ["system", "system"]),
         (system([block(SETUP)], clear_at="next_user_message"), ["no"]),
@@ -210,6 +214,19 @@ async def test_the_merged_message_stays_through_the_turns_tool_loop(store: Store
     assert len(opening) == 2
     assert opening[1]["content"] == [block(SETUP), block(TOOL_CHANGE), block("New skill: deploy.")]
     assert opening[1]["output_config"] == LOW  # the turn's own is the newest
+    assert mid_loop == [*opening, CALL, RESULT]
+
+
+async def test_a_chat_whose_setup_is_all_reminders_keeps_it_without_the_old_counts(store: Store) -> None:
+    # Claude Code on Haiku 4.5 and Opus 4.7: no system messages, and a new token count every turn.
+    count = reminder(COUNT)
+    first = user(reminder(SETUP), count, CLAUDE_MD, question(0))
+    chat = [first, answer(0), user(count, question(1)), answer(1), user(count, "question 2")]
+    await compacted(store, chat, 3)
+    opening = await sent(store, chat)
+    mid_loop = await sent(store, [*chat, CALL, RESULT])
+
+    assert [texts(m) for m in opening] == [[reminder(SETUP), CLAUDE_MD, "F1", count, "question 2"]]
     assert mid_loop == [*opening, CALL, RESULT]
 
 
