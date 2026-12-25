@@ -862,7 +862,7 @@ Template:
   - One left pending takes effect by itself after 5 idle minutes, as §6 says and as it already did on other models. So does one past the threshold, if `threshold_auto_apply` is on.
 - Review: independent reviewer run, no must-fix. Its should-fix items are done: the activation point above, tests for the idle break point and for server tools, and the note for users.
 - Open (found by the reviewer, older than this change, owner to decide): if the API pauses one of its own tools (`server_tool_use`) inside a client tool loop, no loop is recognised, so a request that doesn't continue from the plan could lose that turn's thinking.
-- **Open: the consult tests sometimes fail when the machine is busy** (once in the earlier session, once here). Cause now confirmed, on `main` too: `tests/test_consult.py` `a_compacted_chat` takes the newest row in `requests` as the chat's latest request, but rows are written in the background and can finish out of order. Delaying the first write by 0.5 s makes it fail every time. Likely fix: `a_chat` waits for pending writes after each turn. Its own PR, if the owner wants it.
+- The consult tests sometimes failed when the machine was busy. This entry first blamed the test helper; the cause was in Liber (rows saved out of order), and #44 fixed it ("Request rows are saved in order", above).
 - Next step: build ADR 0025 (accepted).
 
 ## 2026-12-22 — ADR 0025 built: the client's setup survives a summary
@@ -885,3 +885,20 @@ Template:
   - whether tools already loaded stay loaded after a summary;
   - interactive Claude Code, or a real Claude Code run with this code (the prototype in the ADR was checked against recordings; this build only against made-up chats);
   - whether answers improve.
+
+## 2026-12-25 — #38 made ready for `main`; old token counts no longer pile up in the kept setup
+- Done, as the owner asked:
+  - Merged `main` into `fix/turn-ends-in-system-message`. Only this file conflicted. #38 still pointed at #37's branch, which is merged, so it now targets `main`. #43 (the ADR 0025 build) had been merged into this branch, so #38 carries both changes.
+  - **Fix: the kept setup collected every old token count.** `model/setup.py` only knew the bare form. Claude Code also wraps the count in `<system-reminder>` tags: in a system message on Sonnet 5, and in the user message on Haiku 4.5 and Opus 4.7, where the whole setup is reminders. Both are left out now (a note in ADR 0025 says so). The made-up chats in the tests couldn't show this.
+  - **Fix: `liber purge --session` and recall failed on an older database** until the new `liber serve` had started once (`no such column: items.setup`; found by the reviewer). Both only read, so they now leave that column out.
+- Checked end to end, offline: Claude Code 2.1.358 → `liber serve` → a fake API that rejects thinking whose history changed, and system messages where the documented rules don't allow them. 7 chats, 106 requests, all accepted, no thinking mismatched.
+  - Opus 4.8, Opus 5.6, Sonnet 5 and Haiku 4.5, 8 turns each with two summaries and an undo: the project's and the user's CLAUDE.md, a rule added mid-chat and the environment were in every request; so was the effort setting on Opus 5.6.
+  - A chat summarized on `main` and then upgraded gets its CLAUDE.md back with its next summary.
+  - **Haiku 5.5 had the stuck-plan bug too:** on `main`, a plan never took effect there either.
+- **Owner to decide: a plan still pending from before this change takes effect without CLAUDE.md.** ADR 0025 says versions made before it render as they did, so that is what was accepted, but on the models where plans were stuck it now happens on the next new turn. A pending plan can't be cancelled (undo needs one in effect). The way back works, checked on Opus 4.8 and Haiku 5.5: undo once it has taken effect, then make the plan again.
+  - Proposed: don't let a version made before ADR 0025 take effect if it never has; say why in `edit_skipped` and ask for a new plan. Nothing was sent with it yet, so no bytes have to stay the same.
+- Tests: the wrapped counts in both places, a chat whose setup is all reminders, and purge and recall on a database without the column. All but the all-reminders chat were seen failing first.
+- Review: independent reviewer run on the whole combined change (the two halves had only been reviewed apart). No must-fix; its should-fix items are done: purge and recall, the all-reminders test, §4's wording. Also done: stricter matching of the wrapped counts, clearer names, and a note in ADR 0025 that recall does keep CLAUDE.md's original. Not changed: a chat with rows from an abandoned branch is looked at again on every request, which is cheap and in the background.
+- Not checked: the real API; interactive Claude Code; whether answers improve.
+- make check: all its parts pass, run side by side: format, lint, types, 817 tests, Tier 1 gate (baseline untouched).
+- Next step: owner reviews and merges #38. Before a release, the two live requests ADR 0025 asks for.

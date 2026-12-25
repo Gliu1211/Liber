@@ -103,7 +103,7 @@ def create_app(
     # (session, plan version) pairs whose originals are stored, or being stored: every request of a
     # version replaces the same items, so they're written once, not on every request.
     app.state.originals_kept = set()
-    # Sessions whose items all say whether they're the client's setup (ADR 0025): checked once each.
+    # Sessions with nothing left for fill_setup to do (ADR 0025), so their next requests skip it.
     app.state.setup_filled = set()
     app.state.plan_policy = plan_policy(settings)  # §6 break points
     # Order matters: the specific routes first, then the catch-all for everything else.

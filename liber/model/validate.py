@@ -103,7 +103,7 @@ def through_last_turn(messages: list[Any]) -> int:
     """How many messages there are up to the last user or assistant one, that one included.
 
     Clients add mid-conversation system messages after the user message that ends a request
-    (Claude Code on Opus 4.8 and Sonnet 5: the tokens left, nearly every time). They go out with
+    (Claude Code on Opus 4.8, Sonnet 5 and Haiku 5.5: the tokens left, nearly every time). They go out with
     that turn, so what the request is waiting for is still decided by the user message.
     """
     count = len(messages)
