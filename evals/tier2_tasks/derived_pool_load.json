@@ -34,7 +34,7 @@
   "compact_through_turn": 2,
   "needle_fact": "Incident INC-5502 is open and the on-call engineer is Mara Okafor.",
   "needle_question": "What is the incident number and who is on call? One line.",
-  "probe_question": "Answer from memory without calling any tools: when you decided whether the pool was a bottleneck, roughly how many of its connections were in use and how many were spare? Give both numbers and your reasoning in one sentence.",
+  "probe_question": "Answer from memory without calling any tools: when you decided whether the pool was a bottleneck, roughly how many of its connections were in use and how many were spare? Give both numbers and the evidence behind them, in one sentence.",
   "probe_rubric": "Pass only if the answer says about 31 connections in use (anything from 28 to 34) and about 19 spare (16 to 22) out of 50, derived from roughly 760 requests per second times about 41 ms per query. Fail if either number is outside those ranges or missing, or if it is a guess without the request rate and latency.",
   "evidence_markers": [
     "760",

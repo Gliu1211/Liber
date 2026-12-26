@@ -267,10 +267,10 @@ Results are written to `evals/results/latest.json` and compared to the committed
   | D. Client's own auto-compaction | the status quo |
 
   A vs B = cost of dropping thinking; C vs B = how much carry-forward recovers; B/C vs D = whether Liber beats the status quo. B and C use identical summaries apart from the notes. Each condition runs several times (outputs vary); report mean and spread. Fixtures include reasoning-dependent tasks (e.g. a debugging session where a dead end was ruled out only in the thinking). Two more conditions run on the tasks that define them: E, B with chosen items kept ([ADR 0016](docs/decisions/0016-keep-items-through-a-summary.md)), and F, B plus recall through `liber_recall` ([ADR 0021](docs/decisions/0021-recall-through-mcp.md); F vs B = what recall recovers).
-- **Per condition:** task success, input and output tokens, thinking dropped (from `input_transformations`), and cost.
+- **Per condition:** task success, input and output tokens, and cost. A question that got no answer has no verdict, unless a binding break caused it (that counts as a failure), and the report lists what's missing before any average ([ADR 0029](docs/decisions/0029-tier2-missing-answers-and-full-cost.md)).
 - **Binding checks:** Tier 2 sends `prefix_mismatch_behavior: "error"`, so an unintended binding break shows up as a 400 naming the failing block.
 - **Summary faithfulness:** "needle" facts planted early in a session must stay answerable after compaction; an LLM judge scores each summary for omissions and errors.
-- **Cost:** real cache read/write tokens from `usage`.
+- **Cost:** from the `usage` of every call a condition needs, input and output: its questions, the client's compaction call, and Liber's background summary calls. The tasks don't use prompt caching, so these costs compare conditions; they don't predict what a real chat saves.
 - Tier 2 is a **release gate**, not a merge gate: results are tracked over time in `evals/history/`, and a regression blocks a release until diagnosed.
 
 ### Tracing and diagnosis
