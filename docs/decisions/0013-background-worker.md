@@ -69,7 +69,9 @@ server-side fallback for refusals.
    Calls the model can't take now (connection errors, 408, 409, 429, 5xx) are retried after 1, 2,
    4 s; if they still fail, the rest of the job is left for the session's next request (one wait
    per job, not per exchange). Calls that can't succeed for an exchange (a refusal, a reply of the
-   wrong shape, a 400) are not tried again for it until restart. 401, 403 and 404 (a wrong key, no
+   wrong shape, a 400) are not tried again for it until restart. (Changed by
+   [ADR 0028](0028-ask-again-after-an-unusable-summary.md): a reply Liber can't use,
+   other than a refusal, is asked for once more first.) 401, 403 and 404 (a wrong key, no
    permission, an unknown model) turn the worker off until restart, with one log line. The SDK's
    own retries are off. An exchange repeated within a job is processed once, and grouping a long
    history into exchanges runs in a thread, off the event loop. The loop survives any job, and a

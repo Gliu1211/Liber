@@ -52,8 +52,9 @@ SNAPSHOT_DATE = re.compile(r"-\d{8}$")  # "claude-haiku-5-5-20261001" is "claude
 THINKING_HEADROOM_TOKENS = 4000
 
 # Replies that ended without usable JSON. "schema_enforcement_failed" (models after 5.5): the output
-# never matched the schema, and the docs say to discard it even if it parses.
-UNUSABLE_STOP_REASONS: tuple[str, ...] = ("refusal", "max_tokens", "schema_enforcement_failed")
+# never matched the schema, and the docs say to discard it even if it parses. A refusal is apart
+# (ModelRefused).
+UNUSABLE_STOP_REASONS: tuple[str, ...] = ("max_tokens", "schema_enforcement_failed")
 
 
 class ModelUnavailable(Exception):
@@ -61,7 +62,14 @@ class ModelUnavailable(Exception):
 
 
 class ModelReplyRejected(Exception):
-    """The model answered, but not with something Liber can use (a refusal, cut off, not JSON)."""
+    """The model answered, but not with something Liber can use (cut off, not JSON, the wrong shape).
+
+    The message says why, in Liber's own words, so it can go in the log.
+    """
+
+
+class ModelRefused(ModelReplyRejected):
+    """The model declined to answer. Asking the same again wouldn't change that."""
 
 
 class WorkerMisconfigured(Exception):
@@ -150,6 +158,8 @@ class AnthropicModelClient:
         except Exception as exc:
             raise_if_unavailable(exc)
             raise
+        if response.stop_reason == "refusal":
+            raise ModelRefused("stop_reason refusal")
         if response.stop_reason in UNUSABLE_STOP_REASONS:
             raise ModelReplyRejected(f"stop_reason {response.stop_reason}")
         text = next((block.text for block in response.content if block.type == "text"), None)
@@ -189,18 +199,29 @@ async def with_retries(
     first_delay_seconds: float,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> T:
-    """`call()`, tried again after 1x, 2x, 4x... `first_delay_seconds` while the model is unavailable.
+    """`call()`, tried again where that can help (docs/decisions/0013, 0028):
 
-    Anything else (a bad request, a rejected reply) is raised at once: trying again wouldn't help.
+    - the model is unavailable: after 1x, 2x, 4x... `first_delay_seconds`, `attempts` calls at most;
+    - Liber can't use the reply: once more, right away. Such replies are rare, so the next one is
+      most likely fine, and there's no overload to wait out.
+
+    The two are counted apart. Anything else (a refusal, a bad request) is raised at once: trying
+    again wouldn't help.
     """
-    delay = first_delay_seconds
-    for attempt in range(1, attempts + 1):
+    unavailable = 0  # calls that found the model unavailable
+    asked_again = False
+    while True:
         try:
             return await call()
         except ModelUnavailable as exc:
-            if attempt == attempts:
+            unavailable += 1
+            if unavailable >= attempts:
                 raise
-            log.info("worker_retry", attempt=attempt, delay_seconds=delay, reason=str(exc))
+            delay = first_delay_seconds * 2 ** (unavailable - 1)
+            log.info("worker_retry", attempt=unavailable, delay_seconds=delay, reason=str(exc))
             await sleep(delay)
-            delay *= 2
-    raise AssertionError("unreachable: attempts must be at least 1")
+        except ModelReplyRejected as exc:
+            if asked_again or isinstance(exc, ModelRefused):
+                raise
+            asked_again = True
+            log.info("worker_retry", delay_seconds=0, reason=str(exc))
