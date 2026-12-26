@@ -45,6 +45,30 @@ def test_default_prices_match_the_published_ones(model: str, rates: tuple[float,
     assert price is not None and (price.input, price.cache_write, price.cache_read) == rates
 
 
+@pytest.mark.parametrize(
+    ("model", "output"),
+    [
+        # Same page, read 2026-12-26. Tier 2 prices what a reply cost with these (docs/decisions/0029).
+        ("claude-fable-5-2", 40.0),
+        ("claude-fable-5-1", 50.0),
+        ("claude-fable-5", 50.0),
+        ("claude-opus-5-6", 20.0),
+        ("claude-opus-5-5", 20.0),
+        ("claude-opus-5", 25.0),
+        ("claude-opus-4-8", 25.0),
+        ("claude-sonnet-5-6", 10.0),
+        ("claude-sonnet-5-5", 10.0),
+        ("claude-sonnet-5", 10.0),
+        ("claude-sonnet-4-6", 15.0),
+        ("claude-haiku-5-5", 0.50),
+    ],
+)
+def test_default_output_prices_match_the_published_ones(model: str, output: float) -> None:
+    price = cost.price_for(model, DEFAULT_PRICING)
+
+    assert price is not None and price.output == output
+
+
 def test_haiku_5_5_charges_more_above_100k_tokens() -> None:
     haiku = DEFAULT_PRICING["claude-haiku-5-5"]
 
@@ -52,6 +76,7 @@ def test_haiku_5_5_charges_more_above_100k_tokens() -> None:
 
     assert (short.input, short.cache_write, short.cache_read) == (0.10, 0.125, 0.01)
     assert (long.input, long.cache_write, long.cache_read) == (0.50, 0.625, 0.05)
+    assert (short.output, long.output) == (0.50, 2.50)
     assert DEFAULT_PRICING["claude-opus-5-5"].rates_for(900_000) is DEFAULT_PRICING["claude-opus-5-5"]  # no tier
 
 

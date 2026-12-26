@@ -69,6 +69,9 @@ Three things weren't settled:
      keeps any thinking short, and the token budget leaves room for the verdict after it.
    - A missing verdict (an API failure, a cut-off or malformed reply) is `None`. It is left out of
      rates, and every rate shows how many verdicts it rests on (`[k/n]`).
+     (Changed by [ADR 0029](0029-tier2-missing-answers-and-full-cost.md),
+     proposed: so is the verdict on a declined or blank answer, and missing results come first in
+     the report.)
 6. **Metrics.**
    - Token counts come from each response's `usage`. Input tokens are all-in (uncached, cache reads,
      cache writes, plus D's compaction call), averaged over complete runs only.
@@ -76,6 +79,9 @@ Three things weren't settled:
    - Cost is input-side only, priced from `Settings.pricing`. The table has no output prices;
      output tokens are reported but not priced.
    - B/C's worker summary calls aren't metered: `ModelClient` returns no usage.
+   - (Changed by [ADR 0029](0029-tier2-missing-answers-and-full-cost.md),
+     proposed: output and the worker's calls are priced too, and thinking dropped is only listed when
+     it isn't 0.)
 7. **Report** (`tier2_report.py`, plain functions over the history JSON).
    - Per task and condition: mean, min, max and standard deviation of every metric.
    - Comparisons: A vs B, C vs B, B vs D and C vs D, each as a success-rate difference and an
@@ -118,7 +124,8 @@ Three things weren't settled:
   the database in its thinking and keeps it out of the visible reply. `display: "omitted"`
   thinking can't be carried forward (C = B then).
 - **Cost understates B, C and D a little:** no output prices, and no metering of worker calls.
-  An `output` price column and usage-returning worker calls are follow-ups.
+  An `output` price column and usage-returning worker calls are follow-ups. (Done in
+  [ADR 0029](0029-tier2-missing-answers-and-full-cost.md), proposed.)
 - **Offline tests check plumbing, not quality.**
   - The fake API's answers are rigged so each condition's outcome shows whether the right context
     reached the model.

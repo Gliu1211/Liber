@@ -7,6 +7,8 @@ Kept apart from the runner (tier2.py) so each piece is small:
   block bound to other history (`prefix_mismatch_behavior: "error"`), and such a 400 is recognised
   and reported by the block's path.
 - `Usage`: token counts summed from responses.
+- `FINISHED` / `stopped` / `described_reply`: whether a reply ended on its own, and if not, why.
+- `WorkerMeter`: what the worker's summary calls used, and the replies they got (ADR 0029).
 - `judge`: an LLM judge's pass/fail on an answer, with the answer sent as quoted data.
 
 The API key is only ever an HTTP header of the client (hard rule 2); nothing here stores it.
@@ -19,9 +21,12 @@ from dataclasses import dataclass, fields
 from typing import Any, Protocol
 
 import httpx
+import httpx2  # the HTTP library the Anthropic SDK is built on; it comes with the SDK
+from anthropic import DefaultAsyncHttpxClient
 
 from liber import pipeline
 from liber.plan.thinking import BINDING_BETA
+from liber.worker.summarize import NOTES_SYSTEM
 
 ANTHROPIC_VERSION = "2023-06-01"
 RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504, 529}  # what the SDK itself would retry
@@ -128,6 +133,48 @@ def reply_text(body: dict[str, Any]) -> str:
     return "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
 
 
+# The stop reasons of a reply that ended on its own. After any other one (a refusal, a cut-off, one
+# this code doesn't know) there is no answer to grade (docs/decisions/0029).
+FINISHED = ("end_turn", "stop_sequence")
+
+
+def stopped(body: dict[str, Any]) -> str:
+    """How a reply stopped: its stop reason and, if the API declined the request, the category it named."""
+    why = f"stop_reason {body.get('stop_reason')}"
+    details = body.get("stop_details")
+    if isinstance(details, dict) and details.get("category"):
+        why += f", category {details['category']}"
+        why += f" ({json.dumps(details['explanation'])})" if details.get("explanation") else ""
+    return why
+
+
+REPLY_EXCERPT_CHARS = 300  # per block, in an error that describes a reply
+
+
+def described_reply(content: list[Any]) -> str:
+    """A reply on one line, for an error: its block types in order, and the start of any text.
+
+    Text and thinking text are JSON-quoted, so newlines and quotes stay on the line; long ones are
+    cut, with their length. Signatures and tool inputs are left out, and a block without text (a
+    tool call, redacted thinking) shows only its type.
+    """
+    parts = []
+    for block in content:
+        if not isinstance(block, dict):
+            parts.append(type(block).__name__)
+            continue
+        kind = str(block.get("type"))
+        text = block.get("thinking") if kind == "thinking" else block.get("text")
+        if not isinstance(text, str) or not text.strip():
+            parts.append(kind)
+        elif len(text) > REPLY_EXCERPT_CHARS:
+            excerpt = json.dumps(text[:REPLY_EXCERPT_CHARS] + "…", ensure_ascii=False)
+            parts.append(f"{kind} ({len(text)} chars) {excerpt}")
+        else:
+            parts.append(f"{kind} {json.dumps(text, ensure_ascii=False)}")
+    return "; ".join(parts) or "no content blocks"
+
+
 @dataclass
 class Usage:
     """Tokens the API reported, summed over requests."""
@@ -155,6 +202,62 @@ class Usage:
     @property
     def total_input(self) -> int:
         return self.input_tokens + self.cache_read + self.cache_write
+
+
+@dataclass(frozen=True)
+class WorkerCall:
+    """One call the worker made to write a summary or notes, as the API answered it."""
+
+    kind: str  # "summary" or "notes"
+    usage: Usage
+    stop: str  # see `stopped`
+    finished: bool  # the reply ended on its own
+    text: str  # what the model wrote
+
+    def described(self) -> str:
+        """The call on one line. A long text keeps its start and its end: a cut-off reply's end shows
+        what the model was busy writing."""
+        text = self.text
+        if len(text) > 2 * REPLY_EXCERPT_CHARS:
+            text = f"{text[:REPLY_EXCERPT_CHARS]} […] {text[-REPLY_EXCERPT_CHARS:]}"
+        quoted = json.dumps(text, ensure_ascii=False)
+        return f"{self.kind}: {self.stop}, {self.usage.output_tokens:,} output tokens: {quoted}"
+
+
+class WorkerMeter:
+    """Hears every reply the worker's calls get, so Tier 2 can price them and show one Liber couldn't use.
+
+    The worker itself gets only the parsed summary, and `liber serve` never keeps a bad reply: it can
+    quote the conversation. Tier 2's conversations are made up, so here it's fine to keep. That's why
+    this listens from outside, on the worker's HTTP client, and nothing in the worker changes.
+    (A reply that never arrived, such as after a timeout, can't be counted.)
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[WorkerCall] = []
+
+    def http_client(self, **options: Any) -> httpx2.AsyncClient:
+        """The SDK's own kind of HTTP client, with this listening, for AnthropicModelClient.
+        `options`: tests pass a fake `transport`."""
+        return DefaultAsyncHttpxClient(event_hooks={"response": [self.hear]}, **options)
+
+    async def hear(self, response: httpx2.Response) -> None:
+        """httpx calls this with each response. Failed calls and token counts cost nothing: skipped."""
+        if response.status_code != 200 or response.request.url.path != "/v1/messages":
+            return
+        await response.aread()  # the hook runs before the body has arrived
+        try:
+            body = response.json()
+        except ValueError:
+            return  # the worker finds out by itself; an error here would look like a lost connection
+        if not isinstance(body, dict):
+            return
+        asked = json.loads(response.request.content)
+        kind = "notes" if asked.get("system") == NOTES_SYSTEM else "summary"
+        usage = Usage()
+        usage.add(body)
+        finished = body.get("stop_reason") in FINISHED
+        self.calls.append(WorkerCall(kind, usage, stopped(body), finished, reply_text(body)))
 
 
 JUDGE_SYSTEM = (
@@ -191,8 +294,8 @@ async def judge(api: MessagesApi, model: str, question: str, rubric: str, answer
     result = await api.send(request, ())
     if result.status != 200:
         return None, f"judge failed: HTTP {result.status}: {error_message(result)}"
-    if result.body.get("stop_reason") in ("max_tokens", "refusal"):
-        return None, f"judge stopped: {result.body.get('stop_reason')}"
+    if result.body.get("stop_reason") not in FINISHED:
+        return None, f"judge stopped: {stopped(result.body)}"
     try:
         verdict = json.loads(reply_text(result.body))
     except ValueError:

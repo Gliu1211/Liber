@@ -933,3 +933,45 @@ Template:
 - make check: all its parts pass, run side by side: format, lint, types, 828 tests, Tier 1 gate (baseline untouched).
 - **Not known: why the reply was unusable.** The old log didn't say; the next run's will. It's rare: none of the 56 repeats in the two saved runs lost a summary. If it was cut off, that probably isn't for lack of room: the longest of their 168 summaries has 113 words.
 - Next step: the owner's Tier 2 results. A task that lost a repeat to a missing summary can be rerun alone.
+
+## 2026-12-26 — Tier 2 run of 2026-12-25: what it shows, and fixes to how it's measured
+- The owner sent the run's results (Sonnet 5.6, seven tasks, 3 repeats) with an analysis of them. Checked against the raw data: the analysis's numbers are right, and two of its warnings are problems in the harness.
+- **What the run shows,** on the six tasks without rereads:
+
+  | | Right answers | Input tokens per run |
+  |---|---|---|
+  | A: full context | 15 of 15, and 3 that never came | 8,899 (the 15 answered) |
+  | B: Liber | 11 of 18 | 2,367 |
+  | C: Liber with notes | 12 of 18 | 2,692 |
+  | D: client compaction | 12 of 18 | 6,882 |
+  | E: pins (two tasks) | 6 of 6 | 3,545 |
+  | F: recall (two tasks) | 6 of 6 | 4,845 |
+
+  - Liber with notes did as well as the client's own compaction, on about 60% fewer tokens.
+  - `obscure_setting_in_big_config`: every summary lost the value (B, C and D: 0 of 3). Pins and recall got it back (3 of 3 each).
+  - No binding errors in 105 requests edited by Liber.
+  - It's a small sample: one more right answer moves a task by 33 points.
+- **What was wrong with the measuring,** fixed as [ADR 0029](decisions/0029-tier2-missing-answers-and-full-cost.md) (**Proposed: owner to decide**):
+  - Full context's answers on `derived_pool_load` were blank in all three runs, and graded as wrong. Most likely the API declined the question, which asked for "your reasoning". This was a mistake in the harness from the start: it also graded one blank answer as wrong on 2026-11-10.
+  - B and C had only one result of three on `code_reconstruction_reread`, because a summary was missing, and the page hardly said so.
+  - The cost left out output tokens and Liber's summary calls.
+- Done:
+  - A declined, cut-off or blank answer has no verdict. The report lists missing results before any average, and averages say how many tasks they rest on.
+  - Every call is priced. An estimate for this run: against client compaction little changes (B is about 66% cheaper in total either way), and against full context B's saving shrinks from 73% to 62%. ADR 0029 has the table, also with each task counted equally, which gives smaller savings.
+  - The summary model's unusable replies are saved, so the next run shows why one fails.
+  - `--only TASK` reruns chosen tasks. The pool question now asks for "the evidence behind them".
+  - `evals/history/2026-12-25.json` is as the run saved it. Its `.md` is regenerated with the new rules and says so at the top.
+- Checked end to end, offline: the real command against a stand-in API that declines the pool question and cuts a summary off twice, then a clean run with `--only`. In the 14 repeats where every condition finished, the costs match the stand-in's own log; in the other 4, the conditions that didn't finish have none.
+- Review: independent reviewer run, no must-fix; its should-fix items are done. Missing answers to the second question are listed too, every column of an average says how many tasks it rests on, the page says why the judge gave no verdict, and the cost figures above say how they are averaged.
+- make check: all its parts pass, run side by side: format, lint, types, 870 tests, Tier 1 gate (baseline untouched).
+- **Not known:**
+  - Whether the reworded question is still declined. If it is, the report now says so.
+  - Why the summary failed. It was the same exchange both times (messages 0-5: read a file, write it back whole), so asking once more (ADR 0028, not in this run yet) may not be enough. A guess: with no code to offer, `keep_code` is still a required list of free text, and the summary model pastes the file into it until it hits its limit.
+- **Proposed follow-ups (owner to decide):**
+  - Rerun the two tasks with missing results.
+  - If the saved replies confirm the guess, leave `keep_code` out of the request when there is no code to offer.
+  - Measure cost with prompt caching, as real chats use it. Until then, no claim about money saved.
+  - A condition with notes, pins and recall together. Liber can already make such a plan; no eval measures it.
+  - More tasks, more of them with recall, and longer chats with several summaries, before any headline number.
+  - Choosing pins automatically: new behaviour, so it needs an ADR. E's 100% is an upper bound, because its pins were chosen knowing the question.
+- Next step: the owner reruns the two tasks. For the product: build ADR 0027 (accepted, not started).
