@@ -256,7 +256,7 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_SUGGEST_KEEP_TOKENS` | `20000` | A suggested plan keeps the newest turns as they are until they hold this many tokens (whole exchanges). |
 | `LIBER_SUGGEST_MIN_SAVING_TOKENS` | `10000` | A plan is suggested only if it saves at least this many tokens per request… |
 | `LIBER_SUGGEST_MIN_SAVING_SHARE` | `0.1` | …and at least this share of the latest request's size. |
-| `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok). Replaces the whole default table. |
+| `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok; `output` is optional, only Tier 2 uses it). Replaces the whole default table. |
 | `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts) and for consults (`liber_ask_chat`). Unset: the worker is off, plans can't summarize and chats can't be asked. Never stored or logged. |
 | `LIBER_SUMMARY_MODEL` | `claude-haiku-5-5` | The model that writes summaries and topic labels. Models that always think (such as Opus and Sonnet 5.5 and 5.6) are supported (not yet tried against the real API); their thinking is billed as output ([ADR 0026](docs/decisions/0026-summary-models-that-always-think.md)). |
 | `LIBER_CARRY_FORWARD_REASONING` | `false` | Experiment (ADR 0004 A5): add "earlier decisions and why" notes, from the summarized turns' thinking text, to each summary. |
@@ -333,8 +333,8 @@ and spread, the comparisons (A vs B, C vs B, B and C vs D, and those for E and F
 over earlier runs. Two things to know when reading it
 ([ADR 0029](docs/decisions/0029-tier2-missing-answers-and-full-cost.md)):
 - **"Missing results" comes first.** An answer that never came, for example because the model
-  declined the question or a summary wasn't written, isn't counted as wrong (only a 400 caused by
-  Liber's own edit is). Rerun what's missing before comparing.
+  declined the question or a summary wasn't written, isn't counted as wrong. (If the API rejected
+  a thinking block after Liber's edit, it is.) Rerun what's missing before comparing.
 - **The cost covers every call a condition needs,** including Liber's own summary calls. The tasks
   don't use prompt caching, which real chats rely on, so it doesn't tell you what a chat would save.
 

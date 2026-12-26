@@ -209,6 +209,7 @@ def test_an_empty_answer_in_an_older_file_is_not_a_verdict() -> None:
     assert stats["B"].success.mean == pytest.approx(2 / 3)
     assert "| A: full context | n/a [0/3] | n/a [0/3] |" in text
     assert "| A vs B | what dropping thinking costs | n/a | n/a | n/a |" in text  # success said -67%
+    assert "- t1 A #1: the probe answer is blank\n- t1 A #1: the needle answer is blank\n" in text  # why
 
 
 def test_missing_results_are_listed_before_any_average() -> None:
@@ -224,15 +225,39 @@ def test_missing_results_are_listed_before_any_average() -> None:
     assert "## Missing results" not in tier2_report.report(FIXED, {"date": "d", "repeats": 3})
 
 
-def test_an_average_says_how_many_tasks_it_rests_on() -> None:
+def test_a_missing_second_answer_is_a_missing_result_too() -> None:
+    runs = [run("t1", "A", i, True, 1000) for i in (1, 2)]
+    runs[1].update(needle_kept=None, errors=["no answer: stop_reason refusal: no content blocks"])
+
+    text = tier2_report.report(runs, {"date": "d", "repeats": 2})
+
+    assert "\n- t1: A 1 of 2\n" in text
+
+
+def test_each_average_says_how_many_tasks_it_rests_on() -> None:
     runs = [run(task, c, 1, True, 600) for task in ("t2", "t3") for c in "AB"]
     runs += [run("t2", "E", 1, True, 600)]  # only t2 runs E
+    runs += [run(task, "D", 1, True, 600) for task in ("t2", "t3")]
+    runs[-1].update(binding_errors=["messages.1.content.0: bound elsewhere"])  # t3 D: a verdict, no token count
 
     text = tier2_report.report(runs, {"date": "d", "repeats": 1})
 
-    assert "| A vs B | what dropping thinking costs | +0% |" in text  # both tasks: nothing to add
-    assert "| A vs E (1 of 2 tasks) | what keeping chosen items leaves unrecovered | +0% |" in text
-    assert "| F vs B | what recall recovers | n/a |" in text
+    assert "| A vs B | what dropping thinking costs | +0% | +0% | +0% |" in text  # both tasks: nothing to add
+    one = "+0% (1 of 2 tasks)"
+    assert f"| A vs E | what keeping chosen items leaves unrecovered | {one} | {one} | {one} |" in text
+    assert f"| B vs D | Liber (thinking dropped) vs client compaction | +0% | {one} | {one} |" in text
+    assert "| F vs B | what recall recovers | n/a | n/a | n/a |" in text
+
+
+def test_the_page_says_why_the_judge_gave_no_verdict() -> None:
+    record = run("t1", "A", 1, None, 1000, answers={"probe": "x", "needle": "y"})
+    record["judge_reasons"] = {"probe": "judge stopped: stop_reason max_tokens", "needle": "states the fact"}
+
+    text = tier2_report.report([record], {"date": "d", "repeats": 1})
+
+    assert "- t1: A 0 of 1\n" in text
+    assert "- t1 A #1: no verdict on the probe answer: judge stopped: stop_reason max_tokens\n" in text
+    assert "states the fact" not in text
 
 
 def test_trends_say_when_verdicts_are_missing(tmp_path: Path) -> None:
@@ -262,6 +287,7 @@ async def test_rejudge_doesnt_pay_to_grade_an_empty_answer() -> None:
 
     assert judge.calls == 1
     assert (graded["success"], graded["needle_kept"]) == (None, True)
+    assert graded["judge_reasons"]["probe"] == "blank answer: nothing to grade"  # not the old verdict's reason
 
 
 # --- Every call a condition needs, priced ---------------------------------------------------------------
@@ -332,6 +358,43 @@ def test_each_worker_call_is_priced_at_its_own_size() -> None:
     record = ConditionRun("t", "B", 1)
 
     assert tier2.total_cost(record, calls * 2, ONCE) == pytest.approx(2 * (60_000 * 0.10 + 1000 * 0.50) / 1e6)
+
+
+def test_a_sum_over_several_requests_isnt_priced_as_one_long_one() -> None:
+    # Two questions of 60k tokens each on Haiku 5.5: neither is over its 100k limit, but the sum is.
+    haiku = Settings(model="claude-haiku-5-5", judge_model="j")
+    short, long = ConditionRun("t", "A", 1), ConditionRun("t", "A", 1)
+    short.usage, long.usage = Usage(input_tokens=90_000), Usage(input_tokens=120_000)
+
+    assert tier2.total_cost(short, None, haiku) == pytest.approx(90_000 * 0.10 / 1e6)
+    assert tier2.total_cost(long, None, haiku) is None  # can't tell, so no price
+
+
+def test_a_run_that_didnt_finish_has_no_cost() -> None:
+    record = ConditionRun("t", "A", 1, usage=Usage(input_tokens=400), errors=["no answer: stop_reason refusal"])
+
+    assert tier2.total_cost(record, None, ONCE) is None  # one question's cost isn't the condition's
+
+
+@pytest.mark.parametrize("page", ["<html>busy</html>", "[]"])
+async def test_listening_doesnt_change_what_the_worker_makes_of_a_bad_reply(page: str) -> None:
+    def client(http: httpx2.AsyncClient) -> AnthropicModelClient:
+        return AnthropicModelClient("test-key", "https://upstream.test", http_client=http)
+
+    async def outcome(worker: AnthropicModelClient) -> str:
+        with pytest.raises(Exception) as caught:
+            await worker.structured("claude-haiku-5-5", "s", "p", {"type": "object"}, 10)
+        return f"{type(caught.value).__name__}: {caught.value}"
+
+    transport = httpx2.MockTransport(
+        lambda request: httpx2.Response(200, text=page, headers={"content-type": "application/json"})
+    )
+    meter = WorkerMeter()
+
+    heard = await outcome(client(meter.http_client(transport=transport)))
+
+    assert heard == await outcome(client(httpx2.AsyncClient(transport=transport)))
+    assert meter.calls == []
 
 
 async def test_the_meter_hears_billed_replies_only() -> None:

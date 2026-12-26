@@ -104,6 +104,17 @@ def verdicts(run: dict[str, Any]) -> tuple[bool | None, bool | None]:
     return (None if "probe" in blank else run["success"], None if "needle" in blank else run["needle_kept"])
 
 
+def problems(run: dict[str, Any]) -> list[str]:
+    """What went wrong in a run besides binding errors, and why an answer has no verdict."""
+    found, blank, reasons = list(run["errors"]), blank_answers(run), run.get("judge_reasons") or {}
+    for question, verdict in zip(("probe", "needle"), verdicts(run), strict=True):
+        if question in blank:
+            found.append(f"the {question} answer is blank")
+        elif verdict is None and question in reasons:
+            found.append(f"no verdict on the {question} answer: {reasons[question]}")
+    return found
+
+
 def complete(run: dict[str, Any]) -> bool:
     """Every question of the run got an answer: its token counts cover the whole condition."""
     return not run["errors"] and not run["binding_errors"] and not blank_answers(run)
@@ -114,6 +125,7 @@ class Stats:
     """One task's runs under one condition, over its repeats."""
 
     runs: int
+    graded: int  # runs with a verdict on both questions
     success: Spread  # 1.0 = the judge passed it, 0.0 = it didn't
     needle: Spread
     input_tokens: Spread  # complete runs only
@@ -136,6 +148,7 @@ def condition_stats(runs: list[dict[str, Any]]) -> Stats:
     checked = [r for r in runs if r.get("summary_has_evidence") is not None]
     return Stats(
         runs=len(runs),
+        graded=sum(1 for success, kept in judged if success is not None and kept is not None),
         success=spread([float(success) for success, _ in judged if success is not None]),
         needle=spread([float(kept) for _, kept in judged if kept is not None]),
         input_tokens=spread([float(total_input(r)) for r in whole]),
@@ -147,7 +160,7 @@ def condition_stats(runs: list[dict[str, Any]]) -> Stats:
         # Files saved before 2026-12-26 have no "total_cost" (their "cost" left calls and output out).
         cost=spread([float(r["total_cost"]) for r in whole if r.get("total_cost") is not None]),
         binding_errors=sum(len(r["binding_errors"]) for r in runs),
-        errors=sum(len(r["errors"]) for r in runs),
+        errors=sum(len(problems(r)) for r in runs),
         summary_had_evidence=sum(1 for r in checked if r["summary_has_evidence"]),
         evidence_checked=len(checked),
     )
@@ -172,7 +185,9 @@ class Comparison:
     success_delta: float | None  # first minus second, in success rate (-1..1): + means the first did better
     input_change: float | None  # first's input tokens relative to second's: + means the first used more
     cost_change: float | None  # the same for dollars
-    tasks: int  # how many tasks have a success difference (an average may rest on some of them only)
+
+    def values(self) -> tuple[float | None, float | None, float | None]:
+        return self.success_delta, self.input_change, self.cost_change
 
 
 def relative(first: Spread, second: Spread) -> float | None:
@@ -189,7 +204,7 @@ def compare(stats: dict[str, Stats]) -> list[Comparison]:
         if a.success.mean is not None and b.success.mean is not None:
             delta = a.success.mean - b.success.mean
         change, cost = relative(a.input_tokens, b.input_tokens), relative(a.cost, b.cost)
-        result.append(Comparison(name, meaning, delta, change, cost, 0 if delta is None else 1))
+        result.append(Comparison(name, meaning, delta, change, cost))
     return result
 
 
@@ -201,11 +216,7 @@ def overall(per_task: dict[str, list[Comparison]]) -> list[Comparison]:
         deltas = [c.success_delta for c in rows if c.success_delta is not None]
         changes = [c.input_change for c in rows if c.input_change is not None]
         costs = [c.cost_change for c in rows if c.cost_change is not None]
-        result.append(
-            Comparison(
-                name, meaning, spread(deltas).mean, spread(changes).mean, spread(costs).mean, sum(c.tasks for c in rows)
-            )
-        )
+        result.append(Comparison(name, meaning, spread(deltas).mean, spread(changes).mean, spread(costs).mean))
     return result
 
 
@@ -272,29 +283,29 @@ def rate(s: Spread, runs: int) -> str:
     return f"{with_spread(s, pct)} [{s.n}/{runs}]"
 
 
-def change_cells(c: Comparison) -> str:
-    return " | ".join(signed_pct(value) for value in (c.success_delta, c.input_change, c.cost_change))
-
-
 def averaged_table(per_task: dict[str, list[Comparison]]) -> list[str]:
-    """The comparisons averaged over these tasks. One that rests on only some of them says so."""
+    """The comparisons averaged over these tasks. An average that rests on only some of them says so."""
     lines = ["| Comparison | Meaning | Success difference | Input tokens | Cost |", "|---|---|---|---|---|"]
-    for c in overall(per_task):
-        partly = f" ({c.tasks} of {len(per_task)} tasks)" if 0 < c.tasks < len(per_task) else ""
-        lines.append(f"| {c.name}{partly} | {c.meaning} | {change_cells(c)} |")
+    for index, average in enumerate(overall(per_task)):
+        cells = []
+        for column, value in enumerate(average.values()):
+            count = sum(1 for comparisons in per_task.values() if comparisons[index].values()[column] is not None)
+            partly = f" ({count} of {len(per_task)} tasks)" if 0 < count < len(per_task) else ""
+            cells.append(signed_pct(value) + partly)
+        lines.append(f"| {average.name} | {average.meaning} | {' | '.join(cells)} |")
     return lines
 
 
 def task_table(comparisons: list[Comparison]) -> list[str]:
     lines = ["| Comparison | Success difference | Input tokens | Cost |", "|---|---|---|---|"]
-    return lines + [f"| {c.name} | {change_cells(c)} |" for c in comparisons]
+    return lines + [f"| {c.name} | {' | '.join(signed_pct(value) for value in c.values())} |" for c in comparisons]
 
 
 def missing_results(stats: dict[str, dict[str, Stats]]) -> list[str]:
-    """Per task, the conditions where some run's main question has no verdict, and how many have one."""
+    """Per task, the conditions where a run lacks a verdict on either question, and how many have both."""
     lines = []
     for task, by_condition in stats.items():
-        short = [f"{c} {s.success.n} of {s.runs}" for c, s in by_condition.items() if s.success.n < s.runs]
+        short = [f"{c} {s.graded} of {s.runs}" for c, s in by_condition.items() if s.graded < s.runs]
         if short:
             lines.append(f"- {task}: {', '.join(short)}")
     return lines
@@ -322,8 +333,8 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
     if missing:
         lines += ["", "## Missing results", ""]
         lines += [
-            "How many runs have a graded answer to the task's main question. Everything below leaves the others "
-            "out, so don't compare a condition listed here until it's complete (\"Other errors\" says what went "
+            "How many runs have a graded answer to both questions. The averages below leave out what's missing, "
+            "so don't compare a condition listed here until it's complete (\"Other errors\" says what went "
             "wrong; `--only TASK` reruns a task).",
             "",
             *missing,
@@ -379,10 +390,10 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
     if failures:
         lines += ["", "## Binding errors (by failing path)", ""]
         lines += [f"- {task} {condition} #{repeat}: `{error}`" for task, condition, repeat, error in failures]
-    problems = [(r["task"], r["condition"], r["repeat"], e) for r in runs for e in r["errors"]]
-    if problems:
+    others = [(r["task"], r["condition"], r["repeat"], e) for r in runs for e in problems(r)]
+    if others:
         lines += ["", "## Other errors", ""]
-        lines += [f"- {task} {condition} #{repeat}: {error}" for task, condition, repeat, error in problems]
+        lines += [f"- {task} {condition} #{repeat}: {error}" for task, condition, repeat, error in others]
     # A repeat's Liber conditions share the worker's calls: list them from the first one only.
     replies: dict[tuple[str, int], list[str]] = {}
     for r in runs:

@@ -940,7 +940,7 @@ Template:
 
   | | Right answers | Input tokens per run |
   |---|---|---|
-  | A: full context | 15 of 15, and 3 that never came | 9,206 |
+  | A: full context | 15 of 15, and 3 that never came | 8,899 (the 15 answered) |
   | B: Liber | 11 of 18 | 2,367 |
   | C: Liber with notes | 12 of 18 | 2,692 |
   | D: client compaction | 12 of 18 | 6,882 |
@@ -957,11 +957,13 @@ Template:
   - The cost left out output tokens and Liber's summary calls.
 - Done:
   - A declined, cut-off or blank answer has no verdict. The report lists missing results before any average, and averages say how many tasks they rest on.
-  - Every call is priced. An estimate for this run: against client compaction nothing changes (B 66% and C 61% cheaper); against full context the saving shrinks from 73% to 62% (B) and from 70% to 56% (C).
+  - Every call is priced. An estimate for this run: against client compaction little changes (B is about 66% cheaper in total either way), and against full context B's saving shrinks from 73% to 62%. ADR 0029 has the table, also with each task counted equally, which gives smaller savings.
   - The summary model's unusable replies are saved, so the next run shows why one fails.
   - `--only TASK` reruns chosen tasks. The pool question now asks for "the evidence behind them".
   - `evals/history/2026-12-25.json` is as the run saved it. Its `.md` is regenerated with the new rules and says so at the top.
-- Checked end to end, offline: the real command against a stand-in API that declines the pool question and cuts a summary off twice, then a clean run with `--only`. The costs match the stand-in's own log in all 18 repeats.
+- Checked end to end, offline: the real command against a stand-in API that declines the pool question and cuts a summary off twice, then a clean run with `--only`. In the 14 repeats where every condition finished, the costs match the stand-in's own log; in the other 4, the conditions that didn't finish have none.
+- Review: independent reviewer run, no must-fix; its should-fix items are done. Missing answers to the second question are listed too, every column of an average says how many tasks it rests on, the page says why the judge gave no verdict, and the cost figures above say how they are averaged.
+- make check: all its parts pass, run side by side: format, lint, types, 870 tests, Tier 1 gate (baseline untouched).
 - **Not known:**
   - Whether the reworded question is still declined. If it is, the report now says so.
   - Why the summary failed. It was the same exchange both times (messages 0-5: read a file, write it back whole), so asking once more (ADR 0028, not in this run yet) may not be enough. A guess: with no code to offer, `keep_code` is still a required list of free text, and the summary model pastes the file into it until it hits its limit.

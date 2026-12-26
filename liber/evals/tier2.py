@@ -682,13 +682,17 @@ async def questions(
     return probe, needle
 
 
-def usage_cost(usage: Usage, model: str, pricing: dict[str, ModelPrice]) -> float | None:
-    """What these tokens cost, in dollars, or None if the pricing table can't say."""
+def usage_cost(usage: Usage, model: str, pricing: dict[str, ModelPrice], summed: bool = False) -> float | None:
+    """What these tokens cost, in dollars, or None if the pricing table can't say.
+
+    `summed`: they're the sum of several requests. If the model charges more for long prompts, and only
+    the sum is long, there's no telling whether any one request was: no price.
+    """
     price = cost.price_for(model, pricing)
     if price is None:
         return None
     rates = price.rates_for(usage.total_input)
-    if rates.output is None:
+    if rates.output is None or (summed and rates is not price):
         return None
     per_million = (
         usage.input_tokens * rates.input
@@ -701,12 +705,15 @@ def usage_cost(usage: Usage, model: str, pricing: dict[str, ModelPrice]) -> floa
 
 def total_cost(run: ConditionRun, calls: list[WorkerCall] | None, settings: Settings) -> float | None:
     """Dollars for every call `run`'s condition needs: its questions, D's compaction call, and for
-    Liber's conditions the worker's `calls`. None if any of it is unknown: a partial sum would look
-    like a price. (The setup turns and the judge aren't part of a condition.)
+    Liber's conditions the worker's `calls`. None if any of it is unknown, or the run didn't get
+    through: a partial sum would look like a price. (The setup turns and the judge aren't part of a
+    condition.)
 
     The worker's calls are priced one by one, since its default model charges more for long prompts.
     """
-    parts = [usage_cost(run.usage + run.overhead, settings.model, settings.pricing)]
+    if run.errors or run.binding_errors:
+        return None
+    parts = [usage_cost(run.usage + run.overhead, settings.model, settings.pricing, summed=True)]
     if run.condition in LIBER_CONDITIONS:
         if calls is None:
             return None
@@ -769,6 +776,7 @@ async def rejudge(
             continue
         # A blank answer (saved before 2026-12-26) was no answer: nothing to pay the judge for.
         run["success"], run["needle_kept"] = tier2_report.verdicts(run)
+        run["judge_reasons"].update(dict.fromkeys(tier2_report.blank_answers(run), "blank answer: nothing to grade"))
         given = {question: answer for question, answer in answers.items() if answer.strip()}
         probe, needle = given.get("probe"), given.get("needle")
         if probe is not None:

@@ -230,6 +230,7 @@ class WorkerMeter:
     The worker itself gets only the parsed summary, and `liber serve` never keeps a bad reply: it can
     quote the conversation. Tier 2's conversations are made up, so here it's fine to keep. That's why
     this listens from outside, on the worker's HTTP client, and nothing in the worker changes.
+    (A reply that never arrived, such as after a timeout, can't be counted.)
     """
 
     def __init__(self) -> None:
@@ -245,7 +246,13 @@ class WorkerMeter:
         if response.status_code != 200 or response.request.url.path != "/v1/messages":
             return
         await response.aread()  # the hook runs before the body has arrived
-        asked, body = json.loads(response.request.content), response.json()
+        try:
+            body = response.json()
+        except ValueError:
+            return  # the worker finds out by itself; an error here would look like a lost connection
+        if not isinstance(body, dict):
+            return
+        asked = json.loads(response.request.content)
         kind = "notes" if asked.get("system") == NOTES_SYSTEM else "summary"
         usage = Usage()
         usage.add(body)

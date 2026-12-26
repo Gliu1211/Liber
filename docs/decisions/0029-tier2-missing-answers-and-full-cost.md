@@ -34,18 +34,21 @@ measures, not in Liber's request path.
 1. **Only a reply that ended on its own is an answer** (`end_turn` or `stop_sequence`). After any other
    stop reason, or a reply without text to a question, there is no verdict. The run records an error
    with the stop reason, the refusal category and what the reply held.
-   - A binding break, a 400 caused by Liber's edit, still counts as a failed answer (ADR 0015).
+   - A binding break, a 400 about a thinking block after Liber's edit, still counts as a failed answer
+     (ADR 0015).
    - The needle question isn't asked after a declined probe: the docs expect another refusal.
    - The same rule covers client compaction's summary and the judge's reply. A declined setup turn
      ends the repeat.
    - Blank answers in older files count as missing too, in the trends as well. The files stay as they
      are.
 2. **The report starts with what's missing.** Before any average, "Missing results" lists each condition
-   with fewer verdicts than runs. An average that rests on only some of its tasks says so
-   ("1 of 2 tasks"), and so do trend cells ("[1/3]").
+   where a run lacks a verdict on either question. An average that rests on only some of its tasks says
+   so ("1 of 2 tasks"), and so do trend cells ("[1/3]"). "Other errors" also says why the judge gave no
+   verdict.
 3. **Every call a condition needs is priced, input and output** (`total_cost`): its two questions, D's
    compaction call, and the worker's calls: summaries for B, E and F, summaries and notes for C.
-   - `Rates` gets an optional `output` price. Without one, the cost is "n/a" rather than too low.
+   - `Rates` gets an optional `output` price. If any part is unknown, the cost is "n/a" rather than
+     too low.
    - Setup, which all conditions share, and the judge aren't included.
    - The saved field has a new name, because `cost` in older files means something else.
 4. **Summary replies that went wrong are kept.** The run saves what the summary model wrote when it
@@ -62,10 +65,19 @@ measures, not in Liber's request path.
 - **Some earlier results read differently.** In the 2026-12-25 run, A vs B on reasoning tasks now rests
   on one task of two, at +0%. In the 2026-11-10 run, A on `dead_end_debugging` goes from 80% to 100% of
   4 answers.
-- **An estimate for the 2026-12-25 run, with every call counted:** B costs 66% less than client
-  compaction and C 61% less, the same as before. Against full context the saving shrinks: from 73% to
-  62% for B, and from 70% to 56% for C (on the five tasks A answered). The run didn't save the worker's
-  usage, so its part is worked out from the size of its requests and a guess at its replies.
+- **What counting every call would change in the 2026-12-25 run.** An estimate: the run didn't save the
+  worker's usage, so that part is worked out from the size of its requests and a guess at its replies.
+
+  | Cost | Input only, without the worker | Every call |
+  |---|---|---|
+  | B vs client compaction, six tasks | -66% (-59%) | -66% (-64%) |
+  | C vs client compaction, six tasks | -61% (-54%) | -61% (-59%) |
+  | B vs full context, the five tasks it answered | -73% (-57%) | -62% (-45%) |
+  | C vs full context, the five tasks it answered | -70% (-52%) | -56% (-38%) |
+
+  First the tasks' costs added up, then in brackets the average of each task's own saving, which is how
+  the report counts. So little changes against client compaction, and the saving against full context
+  shrinks.
 - **These costs still don't predict a real chat's.** Tier 2 sets no prompt-cache markers. In a real chat
   most input is read from the cache, for a twentieth of the price on Sonnet 5.6, so using fewer tokens
   saves less money there. That needs its own measurement.
