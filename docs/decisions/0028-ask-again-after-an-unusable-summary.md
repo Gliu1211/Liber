@@ -1,6 +1,6 @@
 # 0028 — Ask once more when a summary reply can't be used
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-25)
 - Date: 2026-12-25
 
 ## Context

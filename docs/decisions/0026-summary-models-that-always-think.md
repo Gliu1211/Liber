@@ -32,7 +32,7 @@ Checked against the API docs on 2026-12-22:
   `claude-opus-5` accepts `disabled` and `claude-opus-5-5` doesn't. Those requests are unchanged.
 - Any other model gets no `thinking` field, the same low effort, and 4,000 more `max_tokens`.
 - A reply that stops with `schema_enforcement_failed` is rejected. It's asked for once more
-  ([ADR 0028](0028-ask-again-after-an-unusable-summary.md), proposed).
+  ([ADR 0028](0028-ask-again-after-an-unusable-summary.md)).
 - `PROMPT_VERSION` stays: the prompts and the reply's limits are the same, and raising it would
   discard every summary already written.
 

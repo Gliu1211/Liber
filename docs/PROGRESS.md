@@ -923,7 +923,8 @@ Template:
 
 ## 2026-12-25 — Fix: one unusable summary reply no longer blocks a chat
 - Found in the owner's Tier 2 run: `worker_gave_up error=ModelReplyRejected what=summary`. The summary model answered with something Liber couldn't use, and the worker gave up on that exchange until a restart. In Tier 2 that can cost a repeat every condition that uses Liber; in a real chat, no summary can cover that exchange until Liber restarts.
-- Done, as the owner asked ([ADR 0028](decisions/0028-ask-again-after-an-unusable-summary.md), Proposed):
+- Done, as the owner asked ([ADR 0028](decisions/0028-ask-again-after-an-unusable-summary.md)):
+  - **Owner decision (2026-12-25): ADR 0028 accepted** as written.
   - **Asked for once more.** A reply that is cut off, isn't JSON, or has the wrong shape or an empty field is asked for again, right away. After a second one the worker gives up until a restart, as before. A refusal isn't asked for again. Retries for outages are unchanged and counted apart.
   - **The log says why:** `worker_retry` and `worker_gave_up` carry a `reason`, such as `stop_reason max_tokens`. For errors that aren't Liber's own, only the name is logged, because their messages can quote the conversation.
 - Checked end to end, offline: the Tier 2 command against a stand-in API. One bad reply: every condition gets its verdict. An exchange that always fails: two calls, then given up. A refusal: one call.
@@ -931,4 +932,4 @@ Template:
 - Review: independent reviewer run, no must-fix. Its should-fix is done: mixed sequences of bad replies and outages are now tested. So are its smaller points: the reasons for empty fields are tested, and the wording is more exact.
 - make check: all its parts pass, run side by side: format, lint, types, 828 tests, Tier 1 gate (baseline untouched).
 - **Not known: why the reply was unusable.** The old log didn't say; the next run's will. It's rare: none of the 56 repeats in the two saved runs lost a summary. If it was cut off, that probably isn't for lack of room: the longest of their 168 summaries has 113 words.
-- Next step: owner reviews. ADR 0028 needs a decision.
+- Next step: the owner's Tier 2 results. A task that lost a repeat to a missing summary can be rerun alone.
