@@ -951,7 +951,8 @@ Template:
   - `obscure_setting_in_big_config`: every summary lost the value (B, C and D: 0 of 3). Pins and recall got it back (3 of 3 each).
   - No binding errors in 105 requests edited by Liber.
   - It's a small sample: one more right answer moves a task by 33 points.
-- **What was wrong with the measuring,** fixed as [ADR 0029](decisions/0029-tier2-missing-answers-and-full-cost.md) (**Proposed: owner to decide**):
+- **What was wrong with the measuring,** fixed as [ADR 0029](decisions/0029-tier2-missing-answers-and-full-cost.md):
+  - **Owner decision (2026-12-27): ADR 0029 accepted** as written.
   - Full context's answers on `derived_pool_load` were blank in all three runs, and graded as wrong. Most likely the API declined the question, which asked for "your reasoning". This was a mistake in the harness from the start: it also graded one blank answer as wrong on 2026-11-10.
   - B and C had only one result of three on `code_reconstruction_reread`, because a summary was missing, and the page hardly said so.
   - The cost left out output tokens and Liber's summary calls.

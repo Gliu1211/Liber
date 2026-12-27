@@ -1,6 +1,6 @@
 # 0029 — Tier 2: a missing answer isn't a wrong one, and every call is priced
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-27)
 - Date: 2026-12-26
 
 ## Context
