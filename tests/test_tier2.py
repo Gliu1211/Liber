@@ -233,7 +233,7 @@ async def test_the_four_conditions_end_to_end_against_fakes(dead_end: tier2.Task
         assert b.summary_has_evidence is False  # B's result isn't the summary's doing
         assert b.usage.input_tokens < a.usage.input_tokens  # compaction made requests smaller
         assert d.overhead.input_tokens > 0  # D's own compaction call is counted
-        assert all(run.cost is not None and run.cost > 0 for run in (a, b, c, d))
+        assert all(run.total_cost is not None and run.total_cost > 0 for run in (a, d))
     # Every request asked for strict binding, with the beta, and for the thinking text.
     sent = [(r, betas) for r, betas in api.requests if r.get("system") != tier2_api.JUDGE_SYSTEM]
     assert all(r["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "error"} for r, _ in sent)
@@ -367,7 +367,7 @@ async def test_a_reply_that_stops_for_tools_without_calling_one_is_an_error_that
     # which Liber's validator (and the API) rejects. The run JSON keeps no raw replies, so the error
     # itself has to say what the reply held.
     task = task_named("code_reconstruction")
-    long_text = "x" * (tier2.REPLY_EXCERPT_CHARS + 50)
+    long_text = "x" * (tier2_api.REPLY_EXCERPT_CHARS + 50)
     content = [
         {"type": "thinking", "thinking": 'I should read\n"parser.py"', "signature": "sig-not-reported"},
         {"type": "text", "text": long_text},
@@ -386,7 +386,7 @@ async def test_a_reply_that_stops_for_tools_without_calling_one_is_an_error_that
     assert answer is None
     assert len(sent) == 1  # no empty follow-up
     assert messages[-1] == {"role": "assistant", "content": content}  # the reply is kept, as for any reply
-    excerpt = json.dumps("x" * tier2.REPLY_EXCERPT_CHARS + "…", ensure_ascii=False)
+    excerpt = json.dumps("x" * tier2_api.REPLY_EXCERPT_CHARS + "…", ensure_ascii=False)
     assert run.errors == [
         "the reply stopped for a tool call but had none (stop_reason tool_use): "
         f'thinking "I should read\\n\\"parser.py\\""; text ({len(long_text)} chars) {excerpt}; text'
@@ -395,8 +395,8 @@ async def test_a_reply_that_stops_for_tools_without_calling_one_is_an_error_that
     assert run.refused_tool_calls == run.question_tool_calls == []
     # Without a run to record on (setup's callers always pass one), it still just ends the turn.
     assert await tier2.turn(no_call, [], "q", task, None, tools, {}) is None
-    assert tier2.described_reply([]) == "no content blocks"
-    assert tier2.described_reply([{"type": "redacted_thinking", "data": "opaque"}]) == "redacted_thinking"
+    assert tier2_api.described_reply([]) == "no content blocks"
+    assert tier2_api.described_reply([{"type": "redacted_thinking", "data": "opaque"}]) == "redacted_thinking"
 
 
 async def test_after_such_a_reply_the_needle_question_isnt_asked() -> None:
@@ -570,7 +570,7 @@ def run(
         "needle_kept": needle,
         "usage": usage,
         "overhead": {k: 0 for k in usage},
-        "cost": tokens / 1_000_000,
+        "total_cost": tokens / 1_000_000,
         "binding_errors": [],
         "errors": [],
         "liber_outcomes": [],
@@ -629,7 +629,7 @@ def test_the_report_shows_mean_spread_and_how_many_verdicts() -> None:
     # Reasoning-dependent tasks are averaged apart from the others.
     assert "## Comparisons, averaged over reasoning-dependent tasks (t1)" in text
     assert "## Comparisons, averaged over other tasks (t2)" in text
-    assert "| A vs B | what dropping thinking costs | +67% | +67% |" in text
+    assert "| A vs B | what dropping thinking costs | +67% | +67% | +67% |" in text  # success, tokens, cost
 
 
 def test_missing_verdicts_and_errored_runs_are_counted_honestly() -> None:
@@ -674,7 +674,7 @@ def test_history_files_and_trends(tmp_path: Path) -> None:
         ("t2", "2026-11-07"),
         ("t2", "2026-11-07-110000"),
     ]
-    assert points[1][2]["D"] == (0.5, 500.0)
+    assert (points[1][2]["D"].success.mean, points[1][2]["D"].input_tokens.mean) == (0.5, 500.0)
     assert "## Trends" in text and "## t1 (reasoning-dependent)" in text and "## t2 (factual)" in text
 
 

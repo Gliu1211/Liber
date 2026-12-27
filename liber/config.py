@@ -17,11 +17,14 @@ DEFAULT_SUMMARY_MODEL = "claude-haiku-5-5"
 
 
 class Rates(BaseModel):
-    """Input prices in US dollars per million tokens."""
+    """Prices in US dollars per million tokens."""
 
     input: float
     cache_write: float  # 5-minute prompt cache
     cache_read: float
+    # What the model writes. Only Tier 2 uses it (evals/tier2.py): a plan changes what goes in, not
+    # what comes out. Optional, so a price table set in LIBER_PRICING before it existed still loads.
+    output: float | None = None
 
 
 class LongPromptRates(Rates):
@@ -41,29 +44,30 @@ class ModelPrice(Rates):
 
 
 # §6: "pricing ratios come from a user-editable config table, not hard-coded claims". Every rate is
-# Anthropic's published one as of 2026-12-22 (https://platform.claude.com/docs/en/about-claude/pricing;
+# Anthropic's published one as of 2026-12-26 (https://platform.claude.com/docs/en/about-claude/pricing;
 # cache_write is the 5-minute one). Check the current price list; LIBER_PRICING (JSON) replaces the
 # whole table. Keys are model id prefixes; the longest matching one is used, so a point release priced
 # differently from its base model needs its own entry (cache reads aren't always 0.1 x input).
 # ("claude-fable-5-2" would also match a dated "claude-fable-5-2026..."; ids this new carry no date.)
 # "claude-opus-4" is the price of Opus 4.5 to 4.8; Opus 4 and 4.1 cost more, but are retired from the API.
 DEFAULT_PRICING = {
-    "claude-fable-5-2": ModelPrice(input=8.0, cache_write=10.0, cache_read=0.20),
-    "claude-fable-5-1": ModelPrice(input=10.0, cache_write=12.5, cache_read=0.25),
-    "claude-fable-5": ModelPrice(input=10.0, cache_write=12.5, cache_read=1.0),
-    "claude-opus-5-6": ModelPrice(input=4.0, cache_write=5.0, cache_read=0.20),
-    "claude-opus-5-5": ModelPrice(input=4.0, cache_write=5.0, cache_read=0.20),
-    "claude-opus-5": ModelPrice(input=5.0, cache_write=6.25, cache_read=0.50),
-    "claude-opus-4": ModelPrice(input=5.0, cache_write=6.25, cache_read=0.50),
-    "claude-sonnet-5-6": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.10),
-    "claude-sonnet-5-5": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.10),
-    "claude-sonnet-5": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.20),
-    "claude-sonnet-4-6": ModelPrice(input=3.0, cache_write=3.75, cache_read=0.30),
+    "claude-fable-5-2": ModelPrice(input=8.0, cache_write=10.0, cache_read=0.20, output=40.0),
+    "claude-fable-5-1": ModelPrice(input=10.0, cache_write=12.5, cache_read=0.25, output=50.0),
+    "claude-fable-5": ModelPrice(input=10.0, cache_write=12.5, cache_read=1.0, output=50.0),
+    "claude-opus-5-6": ModelPrice(input=4.0, cache_write=5.0, cache_read=0.20, output=20.0),
+    "claude-opus-5-5": ModelPrice(input=4.0, cache_write=5.0, cache_read=0.20, output=20.0),
+    "claude-opus-5": ModelPrice(input=5.0, cache_write=6.25, cache_read=0.50, output=25.0),
+    "claude-opus-4": ModelPrice(input=5.0, cache_write=6.25, cache_read=0.50, output=25.0),
+    "claude-sonnet-5-6": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.10, output=10.0),
+    "claude-sonnet-5-5": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.10, output=10.0),
+    "claude-sonnet-5": ModelPrice(input=2.0, cache_write=2.5, cache_read=0.20, output=10.0),
+    "claude-sonnet-4-6": ModelPrice(input=3.0, cache_write=3.75, cache_read=0.30, output=15.0),
     "claude-haiku-5-5": ModelPrice(
         input=0.10,
         cache_write=0.125,
         cache_read=0.01,
-        long_prompt=LongPromptRates(above_tokens=100_000, input=0.50, cache_write=0.625, cache_read=0.05),
+        output=0.50,
+        long_prompt=LongPromptRates(above_tokens=100_000, input=0.50, cache_write=0.625, cache_read=0.05, output=2.50),
     ),
 }
 

@@ -4,11 +4,12 @@ Input is a list of runs as plain dicts (`asdict(tier2.ConditionRun)`), so a hist
 re-read and re-reported without the runner. For each task and condition, over its repeats:
 
     success rate, needle rate   share of judged answers that passed. A binding break counts as a
-                                fail (tier2.grade); a missing verdict (an API or judge failure) is
-                                left out, and every rate says how many verdicts it rests on.
+                                fail (tier2.grade); a missing verdict (no answer, or an API or judge
+                                failure) is left out, and every rate says how many verdicts it rests on.
     input tokens                all-in: uncached input + cache reads + cache writes, including D's
-                                compaction call, averaged over complete runs (no errors)
-    output, cache read/write, thinking dropped, cost (input side), binding and other errors
+                                compaction call, averaged over complete runs (`complete`)
+    cost                        dollars for every call the condition needs (tier2.total_cost)
+    output, cache read/write, writing the summary, binding and other errors
 
 each as mean, min, max and standard deviation ("spread"). Then the three comparisons §12 names:
 
@@ -21,8 +22,10 @@ F vs B, A vs F (what recall recovers and what it leaves, ADR 0021; F also lists 
 F's input tokens include its recalls' results, the tool's definition and the hint lines, so
 "F vs B" prices recall as a whole, not the recalled text alone,
 
-each with the input-token change, per task, and averaged separately over reasoning-dependent tasks
-and the others (a factual task would otherwise water down what dropping thinking costs).
+each with the change in input tokens and in cost, per task, and averaged separately over
+reasoning-dependent tasks and the others (a factual task would otherwise water down what dropping
+thinking costs). Before any average, the page lists where results are missing: an average over the
+runs that happened to work can say the opposite of the whole (docs/decisions/0029).
 `trends` reads every history file for success and input tokens per task and condition over time.
 """
 
@@ -72,17 +75,49 @@ def spread(values: list[float]) -> Spread:
     return Spread(statistics.fmean(values), min(values), max(values), deviation, len(values))
 
 
+def all_in(usage: dict[str, Any]) -> int:
+    return int(usage["input_tokens"]) + int(usage["cache_read"]) + int(usage["cache_write"])
+
+
 def total_input(run: dict[str, Any]) -> int:
-    """All input tokens a condition used: its requests plus its own overhead (D's compaction call)."""
-    total = 0
-    for usage in (run["usage"], run["overhead"]):
-        total += int(usage["input_tokens"]) + int(usage["cache_read"]) + int(usage["cache_write"])
-    return total
+    """All input tokens a condition used: its requests plus its own overhead (D's compaction call).
+    Not the worker's calls: another, much cheaper model reads those, so they only count in the cost."""
+    return all_in(run["usage"]) + all_in(run["overhead"])
+
+
+def summary_usage(run: dict[str, Any]) -> dict[str, Any] | None:
+    """What writing the summary took: D's compaction call, or the worker's calls for Liber's conditions."""
+    usage = run["overhead"] if run["condition"] == "D" else run.get("summary_usage")
+    return dict(usage) if usage is not None else None
+
+
+def blank_answers(run: dict[str, Any]) -> set[str]:
+    """The questions ("probe", "needle") whose saved answer is blank. Only files saved before
+    2026-12-26 hold any, graded as wrong; most likely the API had declined the question
+    (docs/decisions/0029)."""
+    return {question for question, answer in (run.get("answers") or {}).items() if not answer.strip()}
+
+
+def verdicts(run: dict[str, Any]) -> tuple[bool | None, bool | None]:
+    """The judge's two verdicts, (success, needle kept), without any on a blank answer."""
+    blank = blank_answers(run)
+    return (None if "probe" in blank else run["success"], None if "needle" in blank else run["needle_kept"])
+
+
+def problems(run: dict[str, Any]) -> list[str]:
+    """What went wrong in a run besides binding errors, and why an answer has no verdict."""
+    found, blank, reasons = list(run["errors"]), blank_answers(run), run.get("judge_reasons") or {}
+    for question, verdict in zip(("probe", "needle"), verdicts(run), strict=True):
+        if question in blank:
+            found.append(f"the {question} answer is blank")
+        elif verdict is None and question in reasons:
+            found.append(f"no verdict on the {question} answer: {reasons[question]}")
+    return found
 
 
 def complete(run: dict[str, Any]) -> bool:
-    """Every request of the run went through: its token counts cover the whole condition."""
-    return not run["errors"] and not run["binding_errors"]
+    """Every question of the run got an answer: its token counts cover the whole condition."""
+    return not run["errors"] and not run["binding_errors"] and not blank_answers(run)
 
 
 @dataclass(frozen=True)
@@ -90,13 +125,15 @@ class Stats:
     """One task's runs under one condition, over its repeats."""
 
     runs: int
+    graded: int  # runs with a verdict on both questions
     success: Spread  # 1.0 = the judge passed it, 0.0 = it didn't
     needle: Spread
     input_tokens: Spread  # complete runs only
     output_tokens: Spread
     cache_read: Spread
     cache_write: Spread
-    thinking_dropped: Spread
+    summary_input: Spread  # see `summary_usage`
+    summary_output: Spread
     cost: Spread
     binding_errors: int
     errors: int
@@ -106,19 +143,24 @@ class Stats:
 
 def condition_stats(runs: list[dict[str, Any]]) -> Stats:
     whole = [r for r in runs if complete(r)]
+    judged = [verdicts(r) for r in runs]
+    wrote = [usage for r in whole if (usage := summary_usage(r)) is not None]
     checked = [r for r in runs if r.get("summary_has_evidence") is not None]
     return Stats(
         runs=len(runs),
-        success=spread([float(r["success"]) for r in runs if r["success"] is not None]),
-        needle=spread([float(r["needle_kept"]) for r in runs if r["needle_kept"] is not None]),
+        graded=sum(1 for success, kept in judged if success is not None and kept is not None),
+        success=spread([float(success) for success, _ in judged if success is not None]),
+        needle=spread([float(kept) for _, kept in judged if kept is not None]),
         input_tokens=spread([float(total_input(r)) for r in whole]),
         output_tokens=spread([float(r["usage"]["output_tokens"] + r["overhead"]["output_tokens"]) for r in whole]),
         cache_read=spread([float(r["usage"]["cache_read"]) for r in whole]),
         cache_write=spread([float(r["usage"]["cache_write"]) for r in whole]),
-        thinking_dropped=spread([float(r["usage"]["thinking_dropped"]) for r in whole]),
-        cost=spread([float(r["cost"]) for r in whole if r["cost"] is not None]),
+        summary_input=spread([float(all_in(usage)) for usage in wrote]),
+        summary_output=spread([float(usage["output_tokens"]) for usage in wrote]),
+        # Files saved before 2026-12-26 have no "total_cost" (their "cost" left calls and output out).
+        cost=spread([float(r["total_cost"]) for r in whole if r.get("total_cost") is not None]),
         binding_errors=sum(len(r["binding_errors"]) for r in runs),
-        errors=sum(len(r["errors"]) for r in runs),
+        errors=sum(len(problems(r)) for r in runs),
         summary_had_evidence=sum(1 for r in checked if r["summary_has_evidence"]),
         evidence_checked=len(checked),
     )
@@ -142,6 +184,15 @@ class Comparison:
     meaning: str
     success_delta: float | None  # first minus second, in success rate (-1..1): + means the first did better
     input_change: float | None  # first's input tokens relative to second's: + means the first used more
+    cost_change: float | None  # the same for dollars
+
+    def values(self) -> tuple[float | None, float | None, float | None]:
+        return self.success_delta, self.input_change, self.cost_change
+
+
+def relative(first: Spread, second: Spread) -> float | None:
+    """How much more (+) or less (-) the first mean is than the second, as a share of the second."""
+    return first.mean / second.mean - 1 if first.mean is not None and second.mean else None
 
 
 def compare(stats: dict[str, Stats]) -> list[Comparison]:
@@ -152,10 +203,8 @@ def compare(stats: dict[str, Stats]) -> list[Comparison]:
         delta = None
         if a.success.mean is not None and b.success.mean is not None:
             delta = a.success.mean - b.success.mean
-        change = None
-        if a.input_tokens.mean is not None and b.input_tokens.mean:
-            change = a.input_tokens.mean / b.input_tokens.mean - 1
-        result.append(Comparison(name, meaning, delta, change))
+        change, cost = relative(a.input_tokens, b.input_tokens), relative(a.cost, b.cost)
+        result.append(Comparison(name, meaning, delta, change, cost))
     return result
 
 
@@ -163,16 +212,11 @@ def overall(per_task: dict[str, list[Comparison]]) -> list[Comparison]:
     """Each comparison averaged over the tasks that have a value for it."""
     result = []
     for index, (name, _, _, meaning) in enumerate(COMPARISONS):
-        deltas = [d for c in per_task.values() if (d := c[index].success_delta) is not None]
-        changes = [d for c in per_task.values() if (d := c[index].input_change) is not None]
-        result.append(
-            Comparison(
-                name,
-                meaning,
-                statistics.fmean(deltas) if deltas else None,
-                statistics.fmean(changes) if changes else None,
-            )
-        )
+        rows = [comparisons[index] for comparisons in per_task.values()]
+        deltas = [c.success_delta for c in rows if c.success_delta is not None]
+        changes = [c.input_change for c in rows if c.input_change is not None]
+        costs = [c.cost_change for c in rows if c.cost_change is not None]
+        result.append(Comparison(name, meaning, spread(deltas).mean, spread(changes).mean, spread(costs).mean))
     return result
 
 
@@ -185,11 +229,11 @@ def reread_tasks(runs: list[dict[str, Any]]) -> set[str]:
     return {r["task"] for r in runs if r.get("tools_in_questions")}
 
 
-Trend = tuple[str, str, dict[str, tuple[float | None, float | None]]]  # date, task, condition -> values
+Trend = tuple[str, str, dict[str, Stats]]  # date, task, condition -> stats
 
 
 def trends(history: Path) -> list[Trend]:
-    """(date, task, condition -> (mean success, mean input tokens)) for every history file.
+    """(date, task, condition -> stats) for every history file.
 
     Per task, so adding a task or changing repeats doesn't move an existing task's line. Sorted by
     task, then date ("2026-11-07" before "2026-11-07-110000").
@@ -201,9 +245,7 @@ def trends(history: Path) -> list[Trend]:
             runs = data["runs"]
         except (ValueError, KeyError, OSError):
             continue  # not a Tier 2 result
-        for task, by_condition in summarize(runs).items():
-            values = {c: (s.success.mean, s.input_tokens.mean) for c, s in by_condition.items()}
-            points.append((str(data.get("date", path.stem)), task, values))
+        points += [(str(data.get("date", path.stem)), task, stats) for task, stats in summarize(runs).items()]
     return sorted(points, key=lambda point: (point[1], point[0]))
 
 
@@ -241,15 +283,38 @@ def rate(s: Spread, runs: int) -> str:
     return f"{with_spread(s, pct)} [{s.n}/{runs}]"
 
 
-def comparison_table(comparisons: list[Comparison], with_meaning: bool) -> list[str]:
-    if with_meaning:
-        lines = ["| Comparison | Meaning | Success difference | Input tokens |", "|---|---|---|---|"]
-        return lines + [
-            f"| {c.name} | {c.meaning} | {signed_pct(c.success_delta)} | {signed_pct(c.input_change)} |"
-            for c in comparisons
-        ]
-    lines = ["| Comparison | Success difference | Input tokens |", "|---|---|---|"]
-    return lines + [f"| {c.name} | {signed_pct(c.success_delta)} | {signed_pct(c.input_change)} |" for c in comparisons]
+def averaged_table(per_task: dict[str, list[Comparison]]) -> list[str]:
+    """The comparisons averaged over these tasks. An average that rests on only some of them says so."""
+    lines = ["| Comparison | Meaning | Success difference | Input tokens | Cost |", "|---|---|---|---|---|"]
+    for index, average in enumerate(overall(per_task)):
+        cells = []
+        for column, value in enumerate(average.values()):
+            count = sum(1 for comparisons in per_task.values() if comparisons[index].values()[column] is not None)
+            partly = f" ({count} of {len(per_task)} tasks)" if 0 < count < len(per_task) else ""
+            cells.append(signed_pct(value) + partly)
+        lines.append(f"| {average.name} | {average.meaning} | {' | '.join(cells)} |")
+    return lines
+
+
+def task_table(comparisons: list[Comparison]) -> list[str]:
+    lines = ["| Comparison | Success difference | Input tokens | Cost |", "|---|---|---|---|"]
+    return lines + [f"| {c.name} | {' | '.join(signed_pct(value) for value in c.values())} |" for c in comparisons]
+
+
+def missing_results(stats: dict[str, dict[str, Stats]]) -> list[str]:
+    """Per task, the conditions where a run lacks a verdict on either question, and how many have both."""
+    lines = []
+    for task, by_condition in stats.items():
+        short = [f"{c} {s.graded} of {s.runs}" for c, s in by_condition.items() if s.graded < s.runs]
+        if short:
+            lines.append(f"- {task}: {', '.join(short)}")
+    return lines
+
+
+def trend_cell(s: Stats) -> str:
+    """Success and input tokens, and how many verdicts there are if some are missing."""
+    partly = f" [{s.success.n}/{s.runs}]" if s.success.n < s.runs else ""
+    return f"{pct(s.success.mean)}{partly} · {number(s.input_tokens.mean)}"
 
 
 def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | None = None) -> str:
@@ -261,8 +326,19 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
         "",
         f"Model `{meta.get('model')}`, judge `{meta.get('judge_model')}`, summaries `{meta.get('summary_model')}`, "
         f"{meta.get('repeats')} repeat(s) per condition. Spread: mean (min to max, sd); [k/n]: verdicts out of runs.",
-        "Success difference: + means the first condition did better. Input tokens: + means the first used more.",
+        "Success difference: + means the first condition did better. Input tokens and cost: + means the first "
+        "used more.",
     ]
+    missing = missing_results(stats)
+    if missing:
+        lines += ["", "## Missing results", ""]
+        lines += [
+            "How many runs have a graded answer to both questions. The averages below leave out what's missing, "
+            "so don't compare a condition listed here until it's complete (\"Other errors\" says what went "
+            "wrong; `--only TASK` reruns a task).",
+            "",
+            *missing,
+        ]
     rereads = reread_tasks(runs)
     # Averaged apart: a factual task would water down what dropping thinking costs, and a task with
     # rereads mixes "summary savings" with "what the reread cost" in its token change.
@@ -277,10 +353,10 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
     for label, chosen in groups:
         if chosen:
             lines += ["", f"## Comparisons, averaged over {label} ({', '.join(sorted(chosen))})", ""]
-            lines += comparison_table(overall(chosen), with_meaning=True)
+            lines += averaged_table(chosen)
     header = (
         "| Condition | Success | Needle kept | Input tokens | Output tokens | Cache reads | Cache writes "
-        "| Thinking dropped | Cost (input) | Binding errors | Other errors | Summary had evidence |"
+        "| Writing the summary | Cost | Binding errors | Other errors | Summary had evidence |"
     )
     for task, by_condition in stats.items():
         kind = "reasoning-dependent" if task in reasoning else "factual"
@@ -288,6 +364,7 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
         lines += ["", f"## {task} ({kind})", "", header, "|---" * 12 + "|"]
         for condition, s in by_condition.items():
             evidence = f"{s.summary_had_evidence}/{s.evidence_checked}" if s.evidence_checked else NONE
+            wrote = f"{number(s.summary_input.mean)} in, {number(s.summary_output.mean)} out"
             cells = [
                 rate(s.success, s.runs),
                 rate(s.needle, s.runs),
@@ -295,14 +372,14 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
                 with_spread(s.output_tokens),
                 with_spread(s.cache_read),
                 with_spread(s.cache_write),
-                with_spread(s.thinking_dropped),
+                wrote if s.summary_input.n else NONE,
                 with_spread(s.cost, dollars),
                 str(s.binding_errors),
                 str(s.errors),
                 evidence,
             ]
             lines.append(f"| {condition}: {CONDITION_NAMES[condition]} | " + " | ".join(cells) + " |")
-        lines += ["", *comparison_table(per_task[task], with_meaning=False)]
+        lines += ["", *task_table(per_task[task])]
         if by_condition["B"].summary_had_evidence:
             lines += [
                 "",
@@ -313,10 +390,29 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
     if failures:
         lines += ["", "## Binding errors (by failing path)", ""]
         lines += [f"- {task} {condition} #{repeat}: `{error}`" for task, condition, repeat, error in failures]
-    problems = [(r["task"], r["condition"], r["repeat"], e) for r in runs for e in r["errors"]]
-    if problems:
+    others = [(r["task"], r["condition"], r["repeat"], e) for r in runs for e in problems(r)]
+    if others:
         lines += ["", "## Other errors", ""]
-        lines += [f"- {task} {condition} #{repeat}: {error}" for task, condition, repeat, error in problems]
+        lines += [f"- {task} {condition} #{repeat}: {error}" for task, condition, repeat, error in others]
+    # A repeat's Liber conditions share the worker's calls: list them from the first one only.
+    replies: dict[tuple[str, int], list[str]] = {}
+    for r in runs:
+        if r.get("summary_replies"):
+            replies.setdefault((r["task"], r["repeat"]), r["summary_replies"])
+    if replies:
+        lines += ["", "## Summary replies worth a look", ""]
+        lines += [
+            "What the summary model wrote when it didn't finish a reply. Liber then asks once more "
+            "(docs/decisions/0028). If a summary is still missing, all of that repeat's replies are here.",
+            "",
+        ]
+        lines += [f"- {task} #{repeat}: {reply}" for (task, repeat), group in replies.items() for reply in group]
+    # Every request asks the API to fail rather than drop a thinking block, and Liber leaves old
+    # thinking out by itself, so the API should never report dropping one.
+    dropped = [r for r in runs if r["usage"]["thinking_dropped"]]
+    if dropped:
+        lines += ["", "## Thinking blocks the API dropped (there should be none)", ""]
+        lines += [f"- {r['task']} {r['condition']} #{r['repeat']}: {r['usage']['thinking_dropped']}" for r in dropped]
     # A model that tried a tool during the questions got nothing back (tier2.turn), but say so.
     refused = [(r["task"], r["condition"], r["repeat"], r.get("refused_tool_calls") or []) for r in runs]
     refused = [(task, condition, repeat, calls) for task, condition, repeat, calls in refused if calls]
@@ -353,15 +449,17 @@ def report(runs: list[dict[str, Any]], meta: dict[str, Any], history: Path | Non
         if points:
             columns = " | ".join(f"{c} success · input" for c in CONDITIONS)
             lines += ["", "## Trends", "", f"| Task | Date | {columns} |", "|---" * (len(CONDITIONS) + 2) + "|"]
-            for date, task, values in points:
-                cells = [f"{pct(values[c][0])} · {number(values[c][1])}" for c in CONDITIONS]
+            for date, task, by_condition in points:
+                cells = [trend_cell(by_condition[c]) for c in CONDITIONS]
                 lines.append(f"| {task} | {date} | " + " | ".join(cells) + " |")
     lines += [
         "",
-        "Notes: cost is input side only (the pricing table has no output prices); B/C's worker summary calls",
-        "aren't metered, D's compaction call is. The tasks set no prompt-cache markers, so cache reads and",
-        "writes are only what the API caches on its own. All conditions share each repeat's history, so",
-        "differences within a repeat are paired; the spread shown is per condition.",
+        "Notes: the cost is every call a condition needs, input and output: its questions, D's compaction call,",
+        "and for B, C, E and F the worker's summary calls (for C also its notes). The setup turns, the same for",
+        "all, and the judge aren't in it. The tasks set no prompt-cache markers, so cache reads and writes are",
+        "only what the API caches on its own. In a real chat most input is cached and far cheaper, so these",
+        "costs compare the conditions here; they don't predict what a chat would save. All conditions share",
+        "each repeat's history, so differences within a repeat are paired; the spread shown is per condition.",
         "",
     ]
     return "\n".join(lines)

@@ -1,6 +1,6 @@
 """Tier 2 quality evals: what compaction costs in task success, against real models (ARCHITECTURE.md §12).
 
-    ANTHROPIC_API_KEY=... uv run python -m liber.evals.tier2 --live [--repeats 3] [--model ...]
+    ANTHROPIC_API_KEY=... uv run python -m liber.evals.tier2 --live [--repeats 3] [--model ...] [--only TASK ...]
     ANTHROPIC_API_KEY=... uv run python -m liber.evals.tier2 --live --rejudge evals/history/<date>.json
 
 The second form only grades a saved run's answers again (see `rejudge`): judge calls, nothing else.
@@ -27,7 +27,10 @@ For each task (evals/tier2_tasks/*.json) and each repeat:
             the run's own blob store, the way `liber mcp` would. Only tasks with a
             `recall_probe_question`, the probe worded so recall is allowed.
     3. judging      an LLM judge grades the probe answer against the task's rubric (task success)
-                    and the needle answer against the planted fact (faithfulness).
+                    and the needle answer against the planted fact (faithfulness). A question the
+                    model declined, or answered with nothing, has no verdict (docs/decisions/0029).
+    4. pricing      every call the condition needs, input and output: its questions, D's compaction
+                    call, and for Liber's conditions the worker's summary calls (`total_cost`).
 
 How B and C are run (docs/decisions/0015): Liber's own request path runs in-process
 (`pipeline.prepare` on a throwaway database, plans made with `plan/commands.py`, as the CLI makes
@@ -72,14 +75,19 @@ from liber.cache.recall import (
 from liber.config import DEFAULT_PRICING, DEFAULT_SUMMARY_MODEL, ModelPrice
 from liber.evals import tier2_report
 from liber.evals.tier2_api import (
+    FINISHED,
     NOT_SENT,
     ApiResult,
     HttpMessagesApi,
     MessagesApi,
     Usage,
+    WorkerCall,
+    WorkerMeter,
     binding_error,
+    described_reply,
     judge,
     reply_text,
+    stopped,
     with_strict_binding,
 )
 from liber.model.anthropic import RecentRequests, parse
@@ -95,6 +103,7 @@ from liber.worker.summarize import summarizer_id
 TASKS_DIR = Path("evals/tier2_tasks")
 HISTORY_DIR = Path("evals/history")
 CONDITIONS = tier2_report.CONDITIONS  # ("A", "B", "C", "D", "E", "F")
+LIBER_CONDITIONS = ("B", "C", "E", "F")  # those that need the worker's summaries
 MAX_TOOL_ROUNDS = 5  # per turn: a model still calling tools after this many rounds is an error
 MAX_TOKENS = 4000
 
@@ -182,14 +191,18 @@ class ConditionRun:
     success: bool | None = None  # the judge's verdict on the probe; None: nothing to grade
     needle_kept: bool | None = None
     usage: Usage = field(default_factory=Usage)
-    overhead: Usage = field(default_factory=Usage)  # D's compaction call (B/C's worker calls aren't metered)
-    cost: float | None = None  # input side, dollars, usage + overhead (see `input_cost`)
+    overhead: Usage = field(default_factory=Usage)  # D's compaction call, by the same model as the questions
+    summary_usage: Usage | None = None  # B, C, E, F: the worker's calls, by the summary model (None: not metered)
+    # Dollars for all of it, input and output (see `total_cost`). Files saved before 2026-12-26 have
+    # `cost` instead: the input side only, without the worker's calls.
+    total_cost: float | None = None
     binding_errors: list[str] = field(default_factory=list)  # "path: message" of 400s about thinking
     errors: list[str] = field(default_factory=list)  # anything else that went wrong
     liber_outcomes: list[str] = field(default_factory=list)  # B/C: what Liber did with each request
     thinking_with_text: int = 0  # setup thinking blocks that came back with text (C needs some)
     frozen_blocks: list[str] = field(default_factory=list)  # B/C: the summary blocks Liber sent
     summary_has_evidence: bool | None = None  # B/C: a frozen block contains an evidence marker
+    summary_replies: list[str] = field(default_factory=list)  # B, C, E, F: see `replies_to_show`
     answers: dict[str, str] = field(default_factory=dict)
     asked: dict[str, str] = field(default_factory=dict)  # the questions as asked, so a rejudge can check
     refused_tool_calls: list[str] = field(default_factory=list)  # tools the model tried during the questions
@@ -221,8 +234,8 @@ async def turn(
 ) -> str | None:
     """One user turn on `messages` (extended in place), tool round trips included.
 
-    The reply's text, or None if the turn failed: a rejected request, a reply cut off at
-    max_tokens, or a model still calling tools after MAX_TOOL_ROUNDS (recorded on `run`).
+    The reply's text, or None if the turn failed: a rejected or declined request, a reply cut off
+    at max_tokens, or a model still calling tools after MAX_TOOL_ROUNDS (recorded on `run`).
 
     With `tools=False` (the probe and needle questions, unless the task allows tools there), a tool
     call gets an error result instead of the scripted output, and is recorded. Otherwise a model
@@ -257,8 +270,14 @@ async def turn(
             if run is not None:
                 run.errors.append("a reply was cut off at max_tokens")
             return None
-        if stop != "tool_use":
+        if stop in FINISHED:
             return reply_text(result.body)
+        if stop != "tool_use":
+            # Most likely the API declined ("refusal"): an HTTP 200 with no content. Taken for an
+            # answer, it would be graded as an empty, so wrong, one (docs/decisions/0029).
+            if run is not None:
+                run.errors.append(f"no answer: {stopped(result.body)}: {described_reply(content)}")
+            return None
         calls = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
         if not calls:
             # Answering with no tool results would send an empty user message, which the API (and
@@ -293,33 +312,6 @@ async def turn(
     if run is not None:
         run.errors.append(f"the model was still calling tools after {MAX_TOOL_ROUNDS} rounds")
     return None
-
-
-REPLY_EXCERPT_CHARS = 300  # per block, in an error that describes a reply
-
-
-def described_reply(content: list[Any]) -> str:
-    """A reply on one line, for an error: its block types in order, and the start of any text.
-
-    Text and thinking text are JSON-quoted, so newlines and quotes stay on the line; long ones are
-    cut, with their length. Signatures and tool inputs are left out, and a block without text (a
-    tool call, redacted thinking) shows only its type.
-    """
-    parts = []
-    for block in content:
-        if not isinstance(block, dict):
-            parts.append(type(block).__name__)
-            continue
-        kind = str(block.get("type"))
-        text = block.get("thinking") if kind == "thinking" else block.get("text")
-        if not isinstance(text, str) or not text.strip():
-            parts.append(kind)
-        elif len(text) > REPLY_EXCERPT_CHARS:
-            excerpt = json.dumps(text[:REPLY_EXCERPT_CHARS] + "…", ensure_ascii=False)
-            parts.append(f"{kind} ({len(text)} chars) {excerpt}")
-        else:
-            parts.append(f"{kind} {json.dumps(text, ensure_ascii=False)}")
-    return "; ".join(parts) or "no content blocks"
 
 
 def tool_output(task: Task, workspace: dict[str, str] | None, call: dict[str, Any]) -> str:
@@ -453,8 +445,9 @@ def thinking_with_text(messages: list[dict[str, Any]]) -> int:
 
 async def worker_summaries(
     task: Task, settings: Settings, history: list[dict[str, Any]], worker_client: ModelClient, directory: Path
-) -> list[tuple[str, ExchangeSummary]]:
-    """The worker's summaries of the history's exchanges, with notes: written once, shared by B and C."""
+) -> tuple[list[tuple[str, ExchangeSummary]], bool]:
+    """The worker's summaries of the history's exchanges, with notes: written once, shared by B and C.
+    And whether that's all of them."""
     store = Store(directory / "summaries.db")
     await store.create_tables()
     try:
@@ -466,7 +459,19 @@ async def worker_summaries(
         written = await store.run(lambda db: exchanges.cached_summaries(db.connection(), keys, summarizer))
     finally:
         await store.close()
-    return list(written.items())
+    whole = all(key in written and written[key].notes is not None for key in keys)
+    return list(written.items()), whole
+
+
+def replies_to_show(calls: list[WorkerCall], whole: bool) -> list[str]:
+    """The worker's replies worth a look, described: those that didn't end on their own. If a summary
+    is still missing (`whole` is false), all of them: Liber may have rejected one for what it said."""
+    return [call.described() for call in calls if not (whole and call.finished)]
+
+
+def worker_calls_for(condition: str, calls: list[WorkerCall]) -> list[WorkerCall]:
+    """The worker's calls `condition` needs: the summaries, and for C the notes as well."""
+    return [call for call in calls if call.kind == "summary" or condition == "C"]
 
 
 def copy_summaries(db: Session, summaries: list[tuple[str, ExchangeSummary]], summarizer: str) -> None:
@@ -624,14 +629,37 @@ async def run_client_compaction(
         run.errors.append(f"compaction failed: HTTP {result.status}")
         return None, None
     run.overhead.add(result.body)
+    summary = reply_text(result.body)
+    if result.body.get("stop_reason") not in FINISHED or not summary.strip():
+        # Without a whole summary, D's answers would say nothing about compaction.
+        run.errors.append(
+            f"compaction failed: {stopped(result.body)}: {described_reply(result.body.get('content') or [])}"
+        )
+        return None, None
     messages: list[dict[str, Any]] = []
-    first = CONTINUED.format(summary=reply_text(result.body), prompt=task.probe_question)
-    tools = task.questions_may_use_tools
-    probe = await turn(send, messages, first, task, run, tools, workspace)
-    needle = (
-        await turn(send, messages, task.needle_question, task, run, tools, workspace) if probe is not None else None
+    probe = await ask(
+        send, messages, CONTINUED.format(summary=summary, prompt=task.probe_question), task, run, workspace
     )
+    needle = await ask(send, messages, task.needle_question, task, run, workspace) if probe is not None else None
     return probe, needle
+
+
+async def ask(
+    send: Sender,
+    messages: list[dict[str, Any]],
+    question: str,
+    task: Task,
+    run: ConditionRun,
+    workspace: dict[str, str],
+    recall: Recaller | None = None,
+) -> str | None:
+    """One question's answer, or None if there's nothing to grade: the turn failed, or its reply has
+    no text (recorded on `run`). Setup turns don't go through here: nobody grades their replies."""
+    answer = await turn(send, messages, question, task, run, task.questions_may_use_tools, workspace, recall)
+    if answer is not None and not answer.strip():
+        run.errors.append(f"no answer: the reply has no text: {described_reply(messages[-1]['content'])}")
+        return None
+    return answer
 
 
 async def questions(
@@ -647,26 +675,51 @@ async def questions(
     Tools stay offered (removing them would change the request). Unless the task allows tools here,
     calling one gets nothing back. `workspace`: this condition's own copy. `recall`: F's.
     """
-    tools = task.questions_may_use_tools
-    probe = await turn(send, messages, task.probe_for(run.condition), task, run, tools, workspace, recall)
+    probe = await ask(send, messages, task.probe_for(run.condition), task, run, workspace, recall)
     needle = (
-        await turn(send, messages, task.needle_question, task, run, tools, workspace, recall)
-        if probe is not None
-        else None
+        await ask(send, messages, task.needle_question, task, run, workspace, recall) if probe is not None else None
     )
     return probe, needle
 
 
-def input_cost(usage: Usage, model: str, pricing: dict[str, ModelPrice]) -> float | None:
-    """Input-side dollars at the pricing table's rates (output isn't in the table)."""
+def usage_cost(usage: Usage, model: str, pricing: dict[str, ModelPrice], summed: bool = False) -> float | None:
+    """What these tokens cost, in dollars, or None if the pricing table can't say.
+
+    `summed`: they're the sum of several requests. If the model charges more for long prompts, and only
+    the sum is long, there's no telling whether any one request was: no price.
+    """
     price = cost.price_for(model, pricing)
     if price is None:
         return None
     rates = price.rates_for(usage.total_input)
-    dollars = (
-        usage.input_tokens * rates.input + usage.cache_write * rates.cache_write + usage.cache_read * rates.cache_read
+    if rates.output is None or (summed and rates is not price):
+        return None
+    per_million = (
+        usage.input_tokens * rates.input
+        + usage.cache_write * rates.cache_write
+        + usage.cache_read * rates.cache_read
+        + usage.output_tokens * rates.output
     )
-    return dollars / 1_000_000
+    return per_million / 1_000_000
+
+
+def total_cost(run: ConditionRun, calls: list[WorkerCall] | None, settings: Settings) -> float | None:
+    """Dollars for every call `run`'s condition needs: its questions, D's compaction call, and for
+    Liber's conditions the worker's `calls`. None if any of it is unknown, or the run didn't get
+    through: a partial sum would look like a price. (The setup turns and the judge aren't part of a
+    condition.)
+
+    The worker's calls are priced one by one, since its default model charges more for long prompts.
+    """
+    if run.errors or run.binding_errors:
+        return None
+    parts = [usage_cost(run.usage + run.overhead, settings.model, settings.pricing, summed=True)]
+    if run.condition in LIBER_CONDITIONS:
+        if calls is None:
+            return None
+        parts += [usage_cost(call.usage, settings.summary_model, settings.pricing) for call in calls]
+    known = [part for part in parts if part is not None]
+    return sum(known) if len(known) == len(parts) else None
 
 
 def needle_rubric(task: Task) -> str:
@@ -721,7 +774,11 @@ async def rejudge(
             run["judge_reasons"]["rejudge"] = "Liber's plan wasn't sent: no verdict (answers kept for reference)"
             graded.append(run)
             continue
-        probe, needle = answers.get("probe"), answers.get("needle")
+        # A blank answer (saved before 2026-12-26) was no answer: nothing to pay the judge for.
+        run["success"], run["needle_kept"] = tier2_report.verdicts(run)
+        run["judge_reasons"].update(dict.fromkeys(tier2_report.blank_answers(run), "blank answer: nothing to grade"))
+        given = {question: answer for question, answer in answers.items() if answer.strip()}
+        probe, needle = given.get("probe"), given.get("needle")
         if probe is not None:
             run["success"], run["judge_reasons"]["probe"] = await judge(
                 api, judge_model, probe_question, task.probe_rubric, probe
@@ -813,7 +870,12 @@ async def grade(
 
 
 async def run_task_repeat(
-    api: MessagesApi, worker_client: ModelClient, task: Task, settings: Settings, repeat: int
+    api: MessagesApi,
+    worker_client: ModelClient,
+    task: Task,
+    settings: Settings,
+    repeat: int,
+    meter: WorkerMeter | None = None,
 ) -> list[ConditionRun]:
     history, starts, after_setup = await setup_history(api, task, settings)
     problems = workspace_problems(task, after_setup)
@@ -822,7 +884,10 @@ async def run_task_repeat(
     runs = []
     with tempfile.TemporaryDirectory(prefix="liber-tier2-") as temp:
         directory = Path(temp)
-        summaries = await worker_summaries(task, settings, history, worker_client, directory)
+        if meter is not None:
+            meter.calls.clear()  # what the last repeat's worker did
+        summaries, whole = await worker_summaries(task, settings, history, worker_client, directory)
+        worker_calls = list(meter.calls) if meter is not None else None
         for condition in task.conditions():
             run = ConditionRun(
                 task.name,
@@ -842,14 +907,19 @@ async def run_task_repeat(
             if condition == "A":
                 send = direct_sender(api, base_request(task, settings.model))
                 probe, needle = await questions(send, list(history), task, run, workspace)
-            elif condition in ("B", "C", "E", "F"):
+            elif condition in LIBER_CONDITIONS:
                 probe, needle = await run_liber(
                     api, task, settings, history, through, starts, summaries, run, directory, workspace
                 )
             else:
                 probe, needle = await run_client_compaction(api, task, settings, history, run, workspace)
             await grade(api, task, settings, run, probe, needle)
-            run.cost = input_cost(run.usage + run.overhead, settings.model, settings.pricing)
+            calls = None
+            if condition in LIBER_CONDITIONS and worker_calls is not None:
+                calls = worker_calls_for(condition, worker_calls)
+                run.summary_usage = sum((call.usage for call in calls), Usage())
+                run.summary_replies = replies_to_show(worker_calls, whole)
+            run.total_cost = total_cost(run, calls, settings)
             runs.append(run)
     return runs
 
@@ -861,15 +931,17 @@ async def run_eval(
     settings: Settings,
     progress: Callable[[str], None] = print,
     save: Callable[[list[ConditionRun]], None] | None = None,
+    meter: WorkerMeter | None = None,
 ) -> list[ConditionRun]:
     """Every task, every repeat. A repeat that fails is recorded (as errors on its four runs) and the
-    eval goes on; `save` is called after each repeat with everything so far."""
+    eval goes on; `save` is called after each repeat with everything so far. `meter` hears
+    `worker_client`'s calls; without one, Liber's conditions have no cost."""
     runs: list[ConditionRun] = []
     for task in tasks:
         for repeat in range(1, settings.repeats + 1):
             progress(f"{task.name}: repeat {repeat}/{settings.repeats}")
             try:
-                runs += await run_task_repeat(api, worker_client, task, settings, repeat)
+                runs += await run_task_repeat(api, worker_client, task, settings, repeat, meter)
             except Exception as exc:
                 problem = f"repeat failed: {type(exc).__name__}: {str(exc)[:200]}"
                 progress(f"  {problem}")
@@ -891,6 +963,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary-model", default=DEFAULT_SUMMARY_MODEL)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--tasks", type=Path, default=TASKS_DIR)
+    parser.add_argument("--only", nargs="+", metavar="TASK", help="run just these tasks, by name (default: all)")
     parser.add_argument("--out", type=Path, default=HISTORY_DIR)
     parser.add_argument(
         "--rejudge",
@@ -935,6 +1008,12 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = Settings(args.model, args.judge_model, args.summary_model, args.repeats)
     tasks = load_tasks(args.tasks)
+    if args.only:
+        unknown = sorted(set(args.only) - {task.name for task in tasks})
+        if unknown:
+            print(f"No such task: {', '.join(unknown)}. Tasks: {', '.join(task.name for task in tasks)}")
+            return 2
+        tasks = [task for task in tasks if task.name in args.only]
     meta = {
         "model": args.model,
         "judge_model": args.judge_model,
@@ -948,9 +1027,10 @@ def main(argv: list[str] | None = None) -> int:
 
     async def go() -> None:
         api = HttpMessagesApi(key)
-        worker_client = AnthropicModelClient(key, "https://api.anthropic.com")
+        meter = WorkerMeter()
+        worker_client = AnthropicModelClient(key, "https://api.anthropic.com", http_client=meter.http_client())
         try:
-            await run_eval(api, worker_client, tasks, settings, save=save)
+            await run_eval(api, worker_client, tasks, settings, save=save, meter=meter)
         finally:
             await api.aclose()
             await worker_client.aclose()
