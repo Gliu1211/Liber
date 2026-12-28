@@ -28,7 +28,7 @@ from liber.model.anthropic import parse
 from liber.plan import commands, suggest, trial, versions
 from liber.plan.policy import Candidate, PlanPolicy, RecentTurns
 from liber.plan.versions import PlanError
-from liber.session.store import Store
+from liber.session.store import Store, StoreBusy
 from liber.worker.run import Worker
 from tests.helpers import FakeModel, FakeUpstream, recorded, summarize_now
 
@@ -543,18 +543,56 @@ async def test_a_loop_from_before_a_plan_says_nothing_about_the_plans_undo(chat:
     assert await chat.in_effect() == (1, False)
 
 
+async def test_a_loop_keeps_its_summary_if_the_client_drops_a_system_message(chat: Chat) -> None:
+    """Such as the tokens left, which Claude Code adds after the user's message."""
+    await chat.plan(through=3)
+    chat.reply = A_TOOL_CALL
+    asked = [*chat.messages, user("question 4")]
+    answer = await chat.ask([*asked, {"role": "system", "content": "Tokens left: 9000."}])
+    await chat.ask([*asked, reply_in(answer), result("found")])
+
+    sent = chat.sent[-1].body
+    assert compacted(sent) and reasoning(sent["messages"]) == 1
+
+
+async def test_a_loop_doesnt_go_on_with_a_rejected_version_if_its_turn_then_fell_back(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await chat.plan(through=3)
+    chat.reply = A_TOOL_CALL
+
+    async def rule(body: dict[str, Any]) -> int:
+        if not compacted(body):
+            return 200
+
+        async def busy(*args: Any) -> None:
+            monkeypatch.undo()
+            raise StoreBusy("the database is locked")
+
+        monkeypatch.setattr(pipeline, "identify", busy)  # when the client tries again
+        return 400
+
+    chat.rule = rule
+    await chat.say("question 4")
+    fell_back = (await recorded(chat.app))[-1].liber_outcome
+    answer = await chat.ask([*chat.messages, result("found")])
+
+    assert fell_back == "fallback" and [sent.status for sent in chat.sent[3:]] == [400, 200, 200]
+    assert answer.status_code == 200 and as_the_client_wrote_it(chat) and nothing_misplaced(chat)
+
+
 def test_only_the_latest_turns_are_remembered() -> None:
     turns = RecentTurns(size=2)
-    ways = {turn: Candidate(versions.EMPTY, True, number) for number, turn in enumerate("abc")}
-    turns.remember("a", ways["a"])
-    turns.remember("b", ways["b"])
-    turns.remember("a", ways["a"])  # its loop goes on
-    turns.remember("c", ways["c"])
+    a, b, c = (5, "a"), (5, "b"), (5, "c")  # each turn began with message 5
+    turns.remember(a, Candidate(versions.EMPTY, True, 3))
+    turns.remember(b, Candidate(versions.EMPTY, True, 3))
+    turns.remember(a, Candidate(versions.EMPTY, True, 3))  # its loop goes on
+    turns.remember(c, Candidate(versions.EMPTY, True, 6))  # with a system message after message 5
 
-    assert turns.find("b") is None
+    assert turns.find(b) is None
     # A version takes effect when a turn begins, not again on the loop's next requests.
-    assert turns.find("a") == Candidate(versions.EMPTY, False, 0)
-    assert turns.find("c") == Candidate(versions.EMPTY, False, 2)
+    assert turns.find(a) == Candidate(versions.EMPTY, False, 3)
+    assert turns.find(c) == Candidate(versions.EMPTY, False, 5)
 
 
 # --- The version's first request isn't answered ----------------------------------------------------
@@ -707,8 +745,31 @@ def locked_from_the_answer_on(chat: Chat, status: int) -> Iterator[None]:
         chat.rule = ACCEPT
 
 
+async def test_going_back_waits_for_another_writer_so_the_user_sees_no_error(chat: Chat) -> None:
+    """Longer than the rest of the request path does: the message has failed already."""
+    await chat.plan(through=3)
+    other = sqlite3.connect(chat.app.state.settings.db_path, isolation_level=None)
+
+    async def rule(body: dict[str, Any]) -> int:
+        if not compacted(body):
+            return 200
+        other.execute("BEGIN IMMEDIATE")
+        asyncio.get_running_loop().call_later(0.5, other.rollback)
+        return 400
+
+    chat.rule = rule
+    answer = await chat.say("question 4")
+    other.close()
+
+    assert answer.status_code == 200 and as_the_client_wrote_it(chat)
+    assert await chat.in_effect() == (0, False)
+
+
 @pytest.mark.parametrize("then", ["the same message", "another version", "an earlier point in the chat"])
-async def test_if_going_back_fails_the_answer_is_passed_on_and_the_next_400_tries_again(chat: Chat, then: str) -> None:
+async def test_if_going_back_fails_the_answer_is_passed_on_and_the_next_400_tries_again(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, then: str
+) -> None:
+    monkeypatch.setattr(trial, "GO_BACK_TIMEOUT_MS", 100)  # so that the test doesn't take 5 seconds
     await chat.plan(through=1)
     with locked_from_the_answer_on(chat, 400):
         answer = await chat.post([*chat.messages, user("question 4")])
@@ -1095,6 +1156,50 @@ async def test_two_at_once_both_prepared_before_the_version_is_in_effect(
     assert await chat.in_effect() == (1, False)
 
 
+async def test_two_at_once_on_two_branches_and_the_version_comes_back_for_the_accepted_one(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It took effect on the message that was then rejected, so its place in the chat changes too."""
+    shorter = chat.messages[:4]
+    both_prepared, both_sent = asyncio.Barrier(2), asyncio.Barrier(2)
+    in_effect = asyncio.Event()
+    promote = versions.promote_pending
+
+    async def the_longer_one_first(store: Store, session: str, version: int, turn: tuple[int, str], *args: Any) -> bool:
+        await both_prepared.wait()
+        if turn[0] == len(shorter) + 1:
+            await in_effect.wait()
+        used = await promote(store, session, version, turn, *args)
+        in_effect.set()
+        return used
+
+    async def went_back() -> bool:
+        return await chat.in_effect() == (0, False)
+
+    async def rule(body: dict[str, Any]) -> int:
+        await both_sent.wait()
+        if body["messages"][-1] == user("question 4"):
+            return 400
+        await until(went_back)
+        return 200
+
+    await chat.plan(through=1)
+    monkeypatch.setattr(versions, "promote_pending", the_longer_one_first)
+    chat.rule = rule
+    rejected, accepted = await asyncio.gather(
+        chat.post([*chat.messages, user("question 4")]), chat.post([*shorter, user("another question")])
+    )
+    await wait_for_pending_writes(chat.app)
+    chat.rule = ACCEPT
+    chat.messages = [*shorter, user("another question"), reply_in(accepted)]
+    await chat.say("question 5")
+
+    assert (rejected.status_code, accepted.status_code) == (400, 200)
+    assert await chat.in_effect() == (1, False)
+    assert compacted(chat.sent[-1].body) and nothing_misplaced(chat)
+    assert reasoning(chat.sent[-1].body["messages"]) == 1  # the accepted reply's
+
+
 @pytest.mark.parametrize("statuses", [(200, 400), (400, 200)])
 async def test_two_at_once_after_undoing_a_version_without_an_answer(chat: Chat, statuses: tuple[int, int]) -> None:
     await chat.plan(through=3)
@@ -1141,9 +1246,35 @@ async def test_if_another_plan_is_made_while_a_request_is_prepared_the_version_i
     assert (record.liber_outcome, record.plan_version) == (
         ("rendered", 1) if with_an_accepted_plan else ("passthrough", None)
     )
+    assert record.edit_skipped == f"plan version {before[0] + 1} not used: replaced or rejected in the meantime"
     state = await chat.state()
     assert await chat.in_effect() == before
     assert state.pending is not None and state.pending.number == before[0] + 2
+
+
+async def test_a_version_that_is_rejected_while_a_request_is_prepared_isnt_used(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pending version, which was built on it, is gone then as well."""
+    await chat.plan(through=1)
+    chat.rule = reject(compacted, 529)
+    await chat.say("question 4")  # no answer, so version 1 is still on trial
+    await chat.plan(through=3)
+    promote = versions.promote_pending
+
+    async def a_moment_too_late(*args: Any) -> bool:
+        monkeypatch.undo()
+        state = await chat.state()
+        # The answer to another request.
+        await trial.note_rejected(chat.store, trial.Trial(chat.session, 1, state.activated_at, state.activated_hash))
+        return await promote(*args)
+
+    monkeypatch.setattr(versions, "promote_pending", a_moment_too_late)
+    chat.rule = ACCEPT
+    await chat.say("question 5")
+
+    assert as_the_client_wrote_it(chat)
+    assert await chat.in_effect() == (0, False)
 
 
 # --- Liber doesn't make the same plan again ---------------------------------------------------------

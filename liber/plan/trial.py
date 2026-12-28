@@ -36,6 +36,11 @@ from liber.session.store import Store
 
 log = structlog.get_logger(__name__)
 
+# Going back waits at most this long for another writer. The rest of the request path gives up much
+# sooner (SQLITE_BUSY_TIMEOUT_MS), but here the message has failed already: waiting costs nothing, and
+# giving up would show the user the error.
+GO_BACK_TIMEOUT_MS = 5000
+
 # The `plans` columns of a trial, once it's over.
 TRIAL_OVER = {"trial_started": None, "kept_version": None, "kept_activated_at": None, "kept_activated_hash": None}
 
@@ -174,4 +179,6 @@ async def note_accepted_late(store: Store, trial: Trial) -> None:
 
 async def note_rejected(store: Store, trial: Trial) -> Rejection:
     now = datetime.now(UTC)
-    return await write_on_request_path(store, lambda db: go_back(db.connection(), trial, now))
+    return await store.run(
+        lambda db: go_back(db.connection(), trial, now), busy_timeout_ms=GO_BACK_TIMEOUT_MS, immediate=True
+    )

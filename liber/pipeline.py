@@ -113,8 +113,10 @@ async def prepare(
     `recent`: the app's cache of recent conversations, so only new messages are hashed (ADR 0007).
     Without it every message is hashed, with the same result. `plan_policy`: §6's break points.
     `turns`: the app's memory of how the latest turns were sent, so a tool loop goes on that way.
+    Without it (the evals) nothing is remembered from one call to the next.
     """
     started = time.perf_counter()
+    turns = turns if turns is not None else policy.RecentTurns()
     prepared = Prepared(body=raw_body)
     edited_session = False  # known once the conversation is identified
     try:
@@ -131,6 +133,18 @@ async def prepare(
         prepared.parsed = parsed
         if recent is not None:
             recent.remember(parsed, replacing=previous)
+        messages = request["messages"]
+        # The message that began this turn: how many there are up to it, and its chain hash. The
+        # user's, not a system message after it (the tokens left, say): if the client ever drops or
+        # rewrites that one, the turn is still recognized.
+        loop_start = in_flight_tool_loop_start(messages)
+        count = through_last_turn(messages[:loop_start])
+        turn = (count, parsed.chain_hashes[count - 1]) if count else None
+        began_as = None
+        if turn and loop_start is not None:
+            began_as = turns.find(turn)
+        elif turn:
+            turns.forget(turn)  # it begins again, maybe another way: remembered below if that works out
         identity = await identify(store, parsed)
         prepared.session_id, prepared.branch_id = identity.session_id, identity.branch_id
         prepared.known_messages, prepared.new_messages = identity.known_messages, identity.new_messages
@@ -138,19 +152,11 @@ async def prepare(
         state = identity.plan
         # Liber has edited this session before: its fallbacks need the drop_block opt-in (rule 1).
         edited_session = state.activated_at is not None or state.applied.number > 0
-        messages = request["messages"]
         estimated_tokens = sum(item.tokens for item in parsed.items)
         prepared.context_share = policy.context_share(request.get("model"), estimated_tokens)
         pending_now = policy.pending_takes_effect(
             state, messages, plan_policy, identity.idle_seconds, prepared.context_share, request.get("model")
         )
-        # The message that began this turn: how many there are up to it, and its chain hash. The
-        # user's, not a system message after it (the tokens left, say): if the client ever drops or
-        # rewrites that one, the turn is still recognized.
-        loop_start = in_flight_tool_loop_start(messages)
-        count = through_last_turn(messages[:loop_start])
-        turn = (count, parsed.chain_hashes[count - 1]) if count else None
-        began_as = turns.find(turn[1]) if turns is not None and turn and loop_start is not None else None
         candidates = policy.candidates(state, messages, parsed.chain_hashes, pending_now, began_as)
         decided = what_to_send(parsed, candidates, reference, prepared)
 
@@ -160,11 +166,13 @@ async def prepare(
         if decided and decided[0].takes_effect and turn and identity.session_id:
             number = decided[0].version.number
             if not await versions.promote_pending(store, identity.session_id, number, turn, identity.seen_at):
-                # In the last few milliseconds another version was made, or the API rejected this one
-                # for another request. The reply wouldn't fit the next request if this one still used
-                # it, so once more, with the version that is in effect.
+                # In the last few milliseconds another version was made, or the API rejected one for
+                # another request. This one can't take effect any more, and with it the reply wouldn't
+                # fit the next request. So once more, with the version that is in effect now.
+                state = await versions.load_state(store, identity.session_id)
                 candidates = policy.candidates(state, messages, parsed.chain_hashes, pending_now=False)
                 decided = what_to_send(parsed, candidates, reference, prepared)
+                prepared.edit_skipped = f"plan version {number} not used: replaced or rejected in the meantime"
         if decided is None:
             return finish(prepared, started, raw_body, edited_session)  # "fallback": prepared says why
         chosen, rendered, to_send = decided
@@ -182,8 +190,7 @@ async def prepare(
                 # A version applied before activation points were recorded (Session 4a): this clean
                 # turn left out all earlier thinking, so it can serve as the point from now on.
                 await versions.backfill_activation(store, identity.session_id, used.number, turn)
-            if turns is not None:
-                turns.remember(turn[1], chosen)
+            turns.remember(turn, chosen)
 
         if to_send is not None:
             prepared.outcome = "rendered"

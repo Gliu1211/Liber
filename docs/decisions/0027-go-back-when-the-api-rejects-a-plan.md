@@ -195,18 +195,22 @@ on every turn. The user can still make a plan by hand. A rejected undo doesn't s
   effect can change on another. The loop's reasoning then no longer fitted, so the API dropped it, or
   rejected the loop's next request where dropping can't be asked for (Sonnet 5.5 with `between_tools`).
   That is older than this ADR, but a trial's end was one more way to get there. Liber now remembers how
-  each turn's first request went out, and sends the rest of its loop the same way. It remembers the
-  latest 100 turns, in memory only: after a restart in the middle of a loop, that loop has the old
-  problem. So a request in a loop says nothing about a version on trial, nor does a reply to tool
-  results.
+  each turn went out, and sends the rest of its loop the same way. It does so for the latest 100 turns
+  of all chats, in memory only. A loop it doesn't remember still has the old problem: after a restart
+  in the middle of it, say, or if the turn's own request was a fallback. A request in a loop therefore
+  says nothing about a version on trial, nor does a reply to tool results.
+- **Going back waits for the database (rule 5),** up to 5 seconds. The rest of the request path gives up
+  after a tenth of a second, so that Liber never slows a message down. Here the message has already
+  failed: waiting costs nothing, and giving up would show the user the error.
 - **Undoing a version that got no answer** leads to the version that was kept. If the API rejects that
   request too, the reasoning the undo left out comes back, but the version in effect is the same. So
   the answer doesn't say "try again" (rule 4), and no rejection is shown.
 - **A 400 for a version that is no longer in effect** (another one took effect first, or another request
   was rejected first) also gets `x-should-retry: true`, as rule 4 says. The exception is the kept
-  version: a request that the newer one doesn't fit would go out just as before. Such a 400 takes
-  nothing back, so it isn't logged or shown as a rejection.
+  version. The API has accepted that one since, so the 400 has another cause, and where the newer
+  version doesn't fit, the same request would go out just as before. A 400 that takes nothing back
+  isn't logged or shown as a rejection.
 - **A plan made while a request is being prepared** (a few milliseconds) replaces the version that
   request was about to use. The request then went out with a version that never took effect, so its
   reply didn't fit the next one. That is older than this ADR. Now the request goes out with the version
-  that is in effect.
+  that is in effect, also if the API rejected one in that moment.

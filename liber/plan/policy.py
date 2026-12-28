@@ -89,24 +89,34 @@ class RecentTurns:
 
     Another branch of the chat can change what is in effect while a loop runs: a version takes
     effect there, or the API accepts or rejects one (docs/decisions/0027). The loop's reasoning was
-    written after the history as the turn's first request had it, so the rest of the loop has to
+    written after the history as the turn's requests had it so far, so the rest of the loop has to
     have it the same way.
 
-    One per process (the app keeps it in app.state), in memory only. For a loop that isn't in here
-    (Liber was restarted, or `size` other turns were sent since its last request) `candidates`
-    decides as usual, with the same result unless another branch changed something.
+    One per process (the app keeps it in app.state), for all chats, in memory only. For a loop that
+    isn't in here `candidates` decides as usual, with the same result unless another branch changed
+    something: Liber was restarted, `size` other turns were sent since the loop's last request, or
+    its turn began with a request that wasn't sent the way a version has it (a fallback, say).
+
+    A turn is given as the user message that began it: how many messages there are up to that one,
+    and its chain hash.
     """
 
     def __init__(self, size: int = 100) -> None:
         self.size = size
-        self.sent_as: dict[str, Candidate] = {}  # by the chain hash of the turn's first message; latest last
+        self.sent_as: dict[str, Candidate] = {}  # by chain hash, the latest last
 
-    def find(self, turn: str) -> Candidate | None:
-        return self.sent_as.get(turn)
+    def find(self, turn: tuple[int, str]) -> Candidate | None:
+        return self.sent_as.get(turn[1])
 
-    def remember(self, turn: str, chosen: Candidate) -> None:
-        self.sent_as.pop(turn, None)  # so that it goes to the end
-        self.sent_as[turn] = replace(chosen, takes_effect=False)
+    def forget(self, turn: tuple[int, str]) -> None:
+        self.sent_as.pop(turn[1], None)
+
+    def remember(self, turn: tuple[int, str], chosen: Candidate) -> None:
+        # Thinking is left out up to the user's message at most. A system message after it can be
+        # missing from the loop's next request, and then a higher index would reach into the loop.
+        stale_before = min(chosen.stale_thinking_before, turn[0])
+        self.forget(turn)  # so that it goes to the end
+        self.sent_as[turn[1]] = replace(chosen, takes_effect=False, stale_thinking_before=stale_before)
         if len(self.sent_as) > self.size:
             del self.sent_as[next(iter(self.sent_as))]
 
