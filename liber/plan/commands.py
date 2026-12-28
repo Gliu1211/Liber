@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from liber.cache import exchanges
 from liber.config import DEFAULT_PRICING, DEFAULT_SUMMARY_MODEL, ModelPrice
 from liber.model.anthropic import parse
+from liber.model.cache_lifetime import ONE_HOUR
 from liber.model.items import ExchangeSummary, Operation, OperationKind, Plan, Setup
 from liber.model.setup import KEPT
 from liber.plan import cost, versions
@@ -39,7 +40,7 @@ from liber.plan.apply import (
     summarize_operation,
 )
 from liber.plan.versions import PlanError
-from liber.session.store import BranchRecord, ChainNode, ItemRecord, RequestRecord, Store
+from liber.session.store import BranchRecord, ChainNode, ItemRecord, RequestRecord, Store, last_use
 from liber.worker.summarize import summarizer_id
 
 log = structlog.get_logger(__name__)
@@ -112,7 +113,8 @@ async def session_view(
     if state.pending is not None:
         price = cost.price_for(model, pricing if pricing is not None else DEFAULT_PRICING)
         counted = cost.with_exact_counts(items, done, exact)
-        estimate = cost.estimate(counted, state.applied.plan, state.pending.plan, price, state.activated_at)
+        kept = await store.run(lambda db: last_use(db.connection(), session_id).cache_seconds)
+        estimate = cost.estimate(counted, state.applied.plan, state.pending.plan, price, state.activated_at, kept)
     return SessionView(session_id, items, state, model, done, summaries, exact, estimate, api_said)
 
 
@@ -248,11 +250,12 @@ def describe_estimate(
     source = (
         f"exact counts for {exact_exchanges} exchange(s), estimates elsewhere" if exact_exchanges else "token estimates"
     )
+    cache = "1-hour" if estimate.cache_seconds == ONE_HOUR else "5-minute"
     lines = [
         f"  applying {what}: {kind} (estimates, from {source})",
         f"    tokens per request (thinking not counted): about {estimate.tokens_now:,} now, "
         f"{estimate.tokens_after:,} after",
-        f"    reprocessed once: about {estimate.reprocessed_tokens:,} tokens",
+        f"    reprocessed once: about {estimate.reprocessed_tokens:,} tokens, written to the {cache} prompt cache",
         f"    reasoning dropped: {estimate.dropped_thinking_blocks} thinking blocks "
         f"(about {estimate.dropped_thinking_tokens:,} tokens), left out from then on",
     ]

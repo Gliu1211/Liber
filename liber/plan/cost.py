@@ -5,7 +5,9 @@ Before a compaction is applied, the user sees (`liber plan show`, the dashboard)
   (see below);
 - tokens reprocessed once: written to the prompt cache again because the history changed
   before them. A minor compaction (only appends after the frozen/live boundary) reprocesses from
-  the old frozen boundary on; a major one (anything else) everything after the system prompt;
+  the old frozen boundary on; a major one (anything else) everything after the system prompt.
+  Priced for the cache the chat uses: writing to the 1-hour one costs more than to the 5-minute one
+  (docs/decisions/0031);
 - the one-time cost of that, the saving per turn (fewer tokens read from the cache on every
   later request), and the payback period in turns;
 - the reasoning dropped: every thinking block in the history when the version takes effect is
@@ -36,6 +38,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from liber.config import ModelPrice
+from liber.model.cache_lifetime import FIVE_MINUTES, ONE_HOUR
 from liber.model.items import OperationKind, Plan
 from liber.plan.policy import is_minor
 
@@ -73,6 +76,7 @@ class Estimate:
     one_time_cost: float | None  # dollars; None without a price for the model
     saving_per_turn: float | None
     payback_turns: int | None  # None: no price, or it never pays back
+    cache_seconds: int  # how long the prompt cache is kept that the one-time cost is for
 
 
 @dataclass(frozen=True)
@@ -120,13 +124,21 @@ def price_for(model: str | None, pricing: dict[str, ModelPrice]) -> ModelPrice |
 
 
 def estimate(
-    items: Iterable[ItemFacts], applied: Plan, pending: Plan, price: ModelPrice | None, activated_at: int | None = None
+    items: Iterable[ItemFacts],
+    applied: Plan,
+    pending: Plan,
+    price: ModelPrice | None,
+    activated_at: int | None = None,
+    cache_seconds: int | None = None,
 ) -> Estimate:
     """`activated_at`: where the applied version took effect, if any (thinking before it is already left out).
-
     It only affects the reasoning-dropped figures: the sizes don't count thinking at all.
+
+    `cache_seconds`: how long the provider keeps the chat in its prompt cache. None, if Liber doesn't
+    know: five minutes, the provider's default.
     """
     items = list(items)
+    kept = cache_seconds or FIVE_MINUTES
     minor = is_minor(applied, pending)
     removed = removed_ids(pending)
     # Thinking sent today: produced after the applied version took effect (all of it, if none has).
@@ -149,7 +161,8 @@ def estimate(
         # Each request pays the rates for its size (some models charge more for long prompts).
         rates_now, rates_after = price.rates_for(tokens_now), price.rates_for(tokens_after)
         # Reprocessed tokens would have been cache reads; now they are cache writes, once.
-        one_time = max(reprocessed, 0) * (rates_after.cache_write - rates_after.cache_read) / 1_000_000
+        cache_write = rates_after.cache_write_1h if kept == ONE_HOUR else rates_after.cache_write
+        one_time = max(reprocessed, 0) * (cache_write - rates_after.cache_read) / 1_000_000
         saving = (tokens_now * rates_now.cache_read - tokens_after * rates_after.cache_read) / 1_000_000
         payback = math.ceil(one_time / saving) if saving > 0 else None
     return Estimate(
@@ -162,6 +175,7 @@ def estimate(
         one_time_cost=one_time,
         saving_per_turn=saving,
         payback_turns=payback,
+        cache_seconds=kept,
     )
 
 

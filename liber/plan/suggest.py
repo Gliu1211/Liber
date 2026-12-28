@@ -36,7 +36,7 @@ from liber.model.items import Plan
 from liber.plan import commands, cost, policy, versions
 from liber.plan.policy import PlanPolicy
 from liber.plan.versions import PlanError
-from liber.session.store import RequestRecord, Store, input_tokens
+from liber.session.store import RequestRecord, Store, input_tokens, last_use
 from liber.worker.summarize import summarizer_id
 
 
@@ -83,6 +83,7 @@ class Suggestion:
     window: int | None
     setup_items: int  # the client's setup it keeps (docs/decisions/0025), and its tokens
     setup_tokens: int
+    left_pending: str  # the break after which it's applied by itself, in words (policy.describe_idle_wait)
 
     @property
     def saving(self) -> int:
@@ -144,7 +145,8 @@ def suggest_now(db: Session, session_id: str, rules: SuggestPolicy) -> Suggestio
         return NoSuggestion(f"summarizing through message {last} isn't possible: {exc}")
     candidate = Plan(operations=state.applied.plan.operations + operations)
     price = cost.price_for(model, rules.pricing)
-    estimate = cost.estimate(counted, state.applied.plan, candidate, price, state.activated_at)
+    kept = last_use(db.connection(), session_id).cache_seconds
+    estimate = cost.estimate(counted, state.applied.plan, candidate, price, state.activated_at, kept)
     saving = estimate.tokens_now - estimate.tokens_after
 
     latest = latest_usage(db, session_id)
@@ -176,6 +178,7 @@ def suggest_now(db: Session, session_id: str, rules: SuggestPolicy) -> Suggestio
         window=window,
         setup_items=len(setup),
         setup_tokens=sum(tokens.get(item_id, 0) for item_id in setup),
+        left_pending=policy.describe_idle_wait(rules.plan_policy, kept),
     )
 
 
@@ -248,8 +251,8 @@ def describe_for_cli(found: Suggestion | NoSuggestion) -> str:
             *describe(found),
             "To use it:",
             f"  liber plan create --session {session} --summarize-through {last}",
-            "Left pending, it's applied at your first new turn after a break (LIBER_IDLE_APPLY_SECONDS), when the",
-            "prompt cache has expired anyway. To apply it at the next turn instead:",
+            f"Left pending, it's applied at your first new turn after {found.left_pending}.",
+            "To apply it at the next turn instead:",
             f"  liber plan apply --session {session}",
         ]
     )
@@ -270,8 +273,6 @@ async def accept(store: Store, session_id: str, through: int, at_next_turn: bool
     )
     if at_next_turn:
         return f"Created plan version {version.number}. It will be applied at the session's next new turn."
-    minutes = rules.plan_policy.idle_apply_seconds / 60
-    return (
-        f"Created plan version {version.number}. It will be applied at your first new turn after a break of over "
-        f"{minutes:g} minutes, when the prompt cache has expired anyway, so it costs nothing extra."
-    )
+    kept = await store.run(lambda db: last_use(db.connection(), session_id).cache_seconds)
+    after_a_break = policy.describe_idle_wait(rules.plan_policy, kept)
+    return f"Created plan version {version.number}. It will be applied at your first new turn after {after_a_break}."

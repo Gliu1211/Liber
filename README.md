@@ -160,9 +160,18 @@ are.
 
 A plan takes effect only when a request starts a new turn, never in the middle of a tool loop:
 when you ask for it (`apply`, `undo`), or on its own once the conversation was idle longer than
-the prompt cache lasts (`LIBER_IDLE_APPLY_SECONDS`, §6). `liber plan show` estimates what applying
-the pending version costs: tokens reprocessed once, the saving per turn, the payback in turns,
-and the reasoning it drops.
+the prompt cache lasts (§6). `liber plan show` estimates what applying the pending version costs:
+tokens reprocessed once, the saving per turn, the payback in turns, and the reasoning it drops.
+
+How long the prompt cache lasts is up to your client, and Liber reads it from each request
+([ADR 0031](docs/decisions/0031-use-the-cache-lifetime-the-client-asks-for.md)). Claude Code asks for
+one hour with a Claude subscription, and for five minutes with an API key.
+
+On the one-hour cache, Claude Code can get there first. If you leave it open, it compacts a chat of 200,000
+tokens or more by itself after about an hour
+([its docs](https://code.claude.com/docs/en/settings-reference#idlecompaction)). That is before the cache
+expires, so a plan waiting in that chat doesn't take effect. Apply the plan at the next turn instead, or
+put `"idleCompaction": false` in Claude Code's settings.
 
 Edited requests keep thinking valid on current models ([ADR 0012](docs/decisions/0012-strip-stale-thinking.md)):
 thinking blocks from before the plan took effect are left out, and the request carries the
@@ -257,14 +266,14 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_RECORD_BODIES` | `true` | Store request/response bodies. Usage and latency are always stored. |
 | `LIBER_PURGE_CONFIRM` | `true` | `liber purge` asks "Delete it? [y/N]" before deleting. `false`: it deletes without asking (`--yes` does that for one run). |
 | `LIBER_UPSTREAM_READ_TIMEOUT` | `600` | Longest silence (seconds) tolerated while streaming. |
-| `LIBER_IDLE_APPLY_SECONDS` | `300` | After this long idle, a pending plan version takes effect at the next new turn (§6). Matches the 5-minute prompt cache; use `3600` if your client uses the 1-hour cache. |
+| `LIBER_IDLE_APPLY_SECONDS` | unset | After this long idle, a pending plan version takes effect at the next new turn (§6). Unset: after as long as the chat's prompt cache lasts, five minutes or one hour, as your client asks ([ADR 0031](docs/decisions/0031-use-the-cache-lifetime-the-client-asks-for.md)). Set, it counts for every chat. |
 | `LIBER_CONTEXT_THRESHOLDS` | 0.7 for 200k windows, 0.2 for 1M windows | Per model (JSON, model id prefix → share of the context window): past it, a chat is marked in the dashboard and, with auto-apply, compacted ([ADR 0020](docs/decisions/0020-suggested-plans.md)). Replaces the whole table. |
 | `LIBER_CONTEXT_THRESHOLD` | `0.7` | The threshold for a model with a known window but no entry in `LIBER_CONTEXT_THRESHOLDS`. |
 | `LIBER_THRESHOLD_AUTO_APPLY` | `false` | For a chat past its threshold, the background worker (so `LIBER_WORKER_API_KEY` is needed) creates the suggested plan and applies it at the next new turn; a pending version is applied there too. |
 | `LIBER_SUGGEST_KEEP_TOKENS` | `20000` | A suggested plan keeps the newest turns as they are until they hold this many tokens (whole exchanges). |
 | `LIBER_SUGGEST_MIN_SAVING_TOKENS` | `10000` | A plan is suggested only if it saves at least this many tokens per request… |
 | `LIBER_SUGGEST_MIN_SAVING_SHARE` | `0.1` | …and at least this share of the latest request's size. |
-| `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok; `output` is optional, only Tier 2 uses it). Replaces the whole default table. |
+| `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok; `output` is optional, only Tier 2 uses it). `cache_write` is the price for the five-minute cache; for the one-hour cache, Liber takes 2 × `input`. Replaces the whole default table. |
 | `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts) and for consults (`liber_ask_chat`). Unset: the worker is off, plans can't summarize and chats can't be asked. Never stored or logged. |
 | `LIBER_SUMMARY_MODEL` | `claude-haiku-5-5` | The model that writes summaries and topic labels. Models that always think (such as Opus and Sonnet 5.5 and 5.6) are supported (not yet tried against the real API); their thinking is billed as output ([ADR 0026](docs/decisions/0026-summary-models-that-always-think.md)). |
 | `LIBER_CARRY_FORWARD_REASONING` | `false` | Experiment (ADR 0004 A5): add "earlier decisions and why" notes, from the summarized turns' thinking text, to each summary. |

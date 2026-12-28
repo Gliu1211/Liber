@@ -31,7 +31,7 @@
     {% set now_button %}<button name="when" value="now"{% if suggestion.over_threshold %} class="primary"{% endif %}>Apply at the next turn</button>{% endset %}
     {% if suggestion.over_threshold %}{{ now_button }}{{ idle_button }}{% else %}{{ idle_button }}{{ now_button }}{% endif %}
   </form>
-  <p class="muted">"When the cache has expired": at your first new turn after a break of over {{ idle_minutes }} minutes, when applying costs nothing extra. "At the next turn": straight away, at the one-time cost above.</p>
+  <p class="muted">"When the cache has expired": at your first new turn after {{ suggestion.left_pending }}. "At the next turn": straight away, at the one-time cost above.</p>
 </div>
 {% elif no_suggestion %}
 <p class="muted no-suggestion">No suggested plan: {{ no_suggestion }}.</p>
