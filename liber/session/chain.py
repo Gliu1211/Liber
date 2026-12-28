@@ -36,6 +36,7 @@ from sqlalchemy import Connection, Table, bindparam, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from liber.model.cache_lifetime import lifetime_after, lifetime_asked
 from liber.model.items import Role
 from liber.model.setup import setup_by_item
 from liber.plan import trial
@@ -51,6 +52,7 @@ from liber.session.store import (
     StoreBusy,
     deepest_known_node,
     insert_new,
+    last_use,
     touch_branch,
 )
 
@@ -253,8 +255,10 @@ class Identity:
     # The session's edit plan (plan/versions.py), read in the same transaction so the request
     # path needs only one trip to the database.
     plan: PlanState = NO_PLAN
-    # Seconds since the conversation's previous request (§6 idle break point); None if new.
+    # Seconds since the chat's previous request, on any branch (§6 idle break point); None if new.
     idle_seconds: float | None = None
+    # How long the provider kept it in its prompt cache after that request, as far as Liber knows.
+    cache_seconds: int | None = None
 
 
 def new_id() -> str:
@@ -277,6 +281,7 @@ async def identify(store: Store, parsed: "ParsedRequest") -> Identity:
     now = datetime.now(UTC)
     if not parsed.chain_hashes:
         return Identity(session_id=None, branch_id=None, known_messages=0, new_messages=0, seen_at=now)
+    cache_asked = lifetime_asked(parsed.original)
     try:
         async with asyncio.timeout(LOCK_WAIT_SECONDS):
             await store.lock.acquire()
@@ -284,7 +289,7 @@ async def identify(store: Store, parsed: "ParsedRequest") -> Identity:
         raise StoreBusy("another request is still being identified") from None
     try:
         return await store.run(
-            lambda db: find_and_register(db.connection(), parsed, now),
+            lambda db: find_and_register(db.connection(), parsed, now, cache_asked),
             busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS,
             immediate=True,
         )
@@ -296,12 +301,20 @@ async def identify(store: Store, parsed: "ParsedRequest") -> Identity:
         store.lock.release()
 
 
-def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime) -> Identity:
-    """The body of identify(): a few plain SQL statements inside its transaction."""
+def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime, cache_asked: int | None) -> Identity:
+    """The body of identify(): a few plain SQL statements inside its transaction.
+
+    `cache_asked`: for how long the request asks the provider to keep the conversation (docs/decisions/0031).
+    """
     hashes = parsed.chain_hashes
     new_session = new_branch = False
     deepest = deepest_known_node(db, hashes)
-    idle_seconds = seconds_between(deepest.last_seen_at, now) if deepest is not None else None
+    # The latest request on any branch counts. Side requests (a recap, `/compact`) use the chat's cache
+    # from branches of their own, and a plan that takes effect counts for every branch.
+    before = last_use(db, deepest.session_id) if deepest is not None else None
+    idle_seconds = seconds_between(before.at, now) if before is not None else None
+    kept_before = before.cache_seconds if before is not None else None
+    cache_seconds = lifetime_after(kept_before, cache_asked, idle_seconds)
 
     if deepest is None:
         # Nothing matches beyond the root: a new conversation with its first branch.
@@ -327,10 +340,12 @@ def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime) ->
             "head_depth": len(hashes),
             "created_at": now,
             "last_seen_at": now,
+            "cache_seconds": cache_seconds,
         }
         insert_new(db, BranchRecord, [branch])
     else:
-        touch_branch(db, branch_id, now, new_head=(hashes[-1], len(hashes)) if known < len(hashes) else None)
+        new_head = (hashes[-1], len(hashes)) if known < len(hashes) else None
+        touch_branch(db, branch_id, now, cache_seconds, new_head)
 
     if known < len(hashes):
         register_new_messages(db, parsed, known, session_id, branch_id, now)
@@ -362,6 +377,8 @@ def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime) ->
         fork_depth=fork_depth,
         plan=plan,
         idle_seconds=idle_seconds,
+        # Not known yet: what this request asks for is the best guess.
+        cache_seconds=kept_before if kept_before is not None else cache_asked,
     )
 
 

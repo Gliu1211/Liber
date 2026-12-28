@@ -328,7 +328,6 @@ async def render_session(
         "suggestion": found if isinstance(found, suggest.Suggestion) else None,
         "suggestion_lines": suggest.describe(found) if isinstance(found, suggest.Suggestion) else [],
         "no_suggestion": found.reason if isinstance(found, suggest.NoSuggestion) else None,
-        "idle_minutes": f"{policy_of(request).idle_apply_seconds / 60:g}",
         "compact": views.compact,
         "percent": views.percent,
         "message": message,

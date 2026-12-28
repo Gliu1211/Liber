@@ -189,6 +189,10 @@ class BranchRecord(Base):
     head_depth: Mapped[int]  # number of messages on the branch
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # How long the provider keeps the chat in its prompt cache after that request, as the client asked:
+    # 300 or 3600 seconds (model/cache_lifetime.py, docs/decisions/0031). The chat's newest one counts.
+    # NULL: not known yet (no request has asked, or the chat is from before Liber kept this).
+    cache_seconds: Mapped[int | None]
 
 
 class ChainNode(Base):
@@ -538,7 +542,6 @@ class KnownNode:
     head_hash: str  # the branch's newest message
     parent_branch_id: str | None
     fork_depth: int
-    last_seen_at: datetime  # the branch's previous request (before this one)
 
 
 def deepest_known_node(db: Connection, hashes: list[str]) -> KnownNode | None:
@@ -558,7 +561,6 @@ def deepest_known_node(db: Connection, hashes: list[str]) -> KnownNode | None:
             BranchRecord.head_hash,
             BranchRecord.parent_branch_id,
             BranchRecord.fork_depth,
-            BranchRecord.last_seen_at,
         )
         .join(BranchRecord, BranchRecord.id == ChainNode.branch_id)
         # One expanding parameter for the whole list: the compiled query is cached and reused.
@@ -570,9 +572,30 @@ def deepest_known_node(db: Connection, hashes: list[str]) -> KnownNode | None:
     return KnownNode(**row._mapping) if row is not None else None  # by column name, not position
 
 
-def touch_branch(db: Connection, branch_id: str, now: datetime, new_head: tuple[str, int] | None) -> None:
+@dataclass(frozen=True)
+class LastUse:
+    """A chat's latest request, on any of its branches."""
+
+    at: datetime
+    cache_seconds: int | None  # how long the provider keeps the chat in its prompt cache after it
+
+
+def last_use(db: Connection, session_id: str) -> LastUse:
+    query = (
+        select(BranchRecord.last_seen_at, BranchRecord.cache_seconds)
+        .where(BranchRecord.session_id == session_id)
+        .order_by(BranchRecord.last_seen_at.desc())
+        .limit(1)
+    )
+    row = db.execute(query).one()  # a session has at least the branch it began with
+    return LastUse(row.last_seen_at, row.cache_seconds)
+
+
+def touch_branch(
+    db: Connection, branch_id: str, now: datetime, cache_seconds: int | None, new_head: tuple[str, int] | None
+) -> None:
     """Mark a branch as just used, and move its head forward if the request added messages."""
-    values: dict[str, Any] = {"last_seen_at": now}
+    values: dict[str, Any] = {"last_seen_at": now, "cache_seconds": cache_seconds}
     if new_head is not None:
         values["head_hash"], values["head_depth"] = new_head
     db.execute(update(BranchRecord).where(BranchRecord.id == branch_id).values(**values))

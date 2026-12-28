@@ -12,9 +12,10 @@ The break points (§6):
     2. threshold: the request fills more than its model's threshold share of the context window
        (`threshold_for`: per model, docs/decisions/0020); recorded on every request, and applies
        the pending version only if `threshold_auto_apply` is on (v1: opt-in)
-    3. idle: the conversation was idle longer than the provider's cache lifetime, so the cache
-       is gone anyway and applying edits costs nothing extra; the pending version is applied
-       on the next request, requested or not
+    3. idle: the conversation was idle longer than the provider keeps it in its prompt cache, so
+       the cache is gone anyway and applying edits costs nothing extra; the pending version is
+       applied on the next request, requested or not. Five minutes or one hour, whichever the
+       client asks for (model/cache_lifetime.py, docs/decisions/0031), unless the user set a time
 
 Major vs minor (§6, D6): a version that only adds operations to the applied one appends after
 the frozen/live boundary (minor); anything else (an undo, a rebuilt or removed summary) changes
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from liber.config import Settings
+from liber.model.cache_lifetime import FIVE_MINUTES
 from liber.model.items import Plan
 from liber.model.validate import in_flight_tool_loop_start, last_turn, tool_results_in
 from liber.plan.versions import EMPTY, PlanState, PlanVersion
@@ -49,7 +51,7 @@ CONTEXT_WINDOWS = (
 class PlanPolicy:
     """The tunable parts of §6 (from Settings in the app; defaults elsewhere)."""
 
-    idle_apply_seconds: float = 300.0  # the provider's prompt-cache lifetime (5 minutes)
+    idle_apply_seconds: float | None = None  # None: as long as the chat's prompt cache is kept (`idle_wait`)
     context_threshold: float = 0.7  # share of the context window, for a model without its own
     # Per model, by id prefix (docs/decisions/0020; the app passes Settings.context_thresholds).
     thresholds: dict[str, float] = field(default_factory=dict)
@@ -146,6 +148,32 @@ def context_share(model: Any, estimated_tokens: int) -> float | None:
     return round(estimated_tokens / window, 4) if window is not None else None
 
 
+def idle_wait(policy: PlanPolicy, cache_seconds: int | None) -> float:
+    """How long a break must be for a pending version to take effect on its own (break point 3).
+
+    `cache_seconds`: how long the provider keeps the chat in its prompt cache; None if Liber doesn't
+    know, and then it's the provider's default.
+    """
+    if policy.idle_apply_seconds is not None:
+        return policy.idle_apply_seconds
+    return cache_seconds or FIVE_MINUTES
+
+
+def describe_idle_wait(policy: PlanPolicy, cache_seconds: int | None) -> str:
+    """That break in words, and what applying costs then, for the dashboard and the CLI."""
+    wait = idle_wait(policy, cache_seconds)
+    kept = cache_seconds or FIVE_MINUTES
+    if wait >= kept:
+        return (
+            f"a break of over {wait / 60:g} minutes, when the prompt cache has expired anyway, so it costs "
+            "nothing extra"
+        )
+    return (  # only if the user set a shorter time
+        f"a break of over {wait / 60:g} minutes (LIBER_IDLE_APPLY_SECONDS). It costs nothing extra only after "
+        f"{kept / 60:g} minutes, when the prompt cache has expired"
+    )
+
+
 def pending_takes_effect(
     state: PlanState,
     messages: list[Any],
@@ -153,11 +181,12 @@ def pending_takes_effect(
     idle_seconds: float | None,
     share: float | None,
     model: Any = None,
+    cache_seconds: int | None = None,
 ) -> bool:
     """Is this the request where the pending version takes effect (a break point, at A1)?"""
     if state.pending is None or not at_clean_turn_boundary(messages):
         return False
-    idle = idle_seconds is not None and idle_seconds > policy.idle_apply_seconds
+    idle = idle_seconds is not None and idle_seconds > idle_wait(policy, cache_seconds)
     over_threshold = policy.threshold_auto_apply and share is not None and share >= threshold_for(policy, model)
     return state.apply_requested or idle or over_threshold
 

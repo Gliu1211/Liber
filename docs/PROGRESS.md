@@ -1037,3 +1037,34 @@ Template:
   - Count left-out reasoning as a saving. The API reports its exact size with each reply (`usage.output_tokens_details.thinking_tokens`).
   - ADR 0009 decided against a cache marker after the frozen blocks, because the client's own markers cover caching. By the docs, they don't when a second plan is applied, and the estimate assumes they do. The amounts are small (about 1,700 tokens in the scripted chat), so this can wait for step 2.
 - Next step: step 1 of ADR 0030, as its own PR (not started). The cache lifetime (first follow-up above) is best fixed before it; otherwise step 1 measures a rule that is about to change. That fix is still the owner's to decide.
+
+## 2026-12-28 — Liber uses the cache lifetime that the client asks for (ADR 0031)
+- Done, as the owner asked: [ADR 0031](decisions/0031-use-the-cache-lifetime-the-client-asks-for.md). Liber always assumed that a chat stays in the prompt cache for five minutes. Now it reads from each request whether the client asks for five minutes or one hour.
+  - A waiting plan applies on its own only after a break longer than that: over an hour with a Claude subscription in Claude Code, over five minutes with an API key.
+  - The price of applying a plan is for the cache the chat uses. `liber plan show`, `liber plan suggest` and the dashboard name the cache and the break.
+  - A consult is priced by what the API says it wrote for how long.
+- **Owner decision (2026-12-28): ADR 0031 accepted** as written.
+- **Fixed with it: a break is counted from the chat's latest request on any branch.** Liber looked only at the branch that the new message continues. Claude Code's side requests (a recap, `/btw`, `/compact`) each end a branch of their own, so after two of them a plan could apply minutes after the chat was last used, with an API key too.
+- **`LIBER_IDLE_APPLY_SECONDS` is now unset by default.** If you set it to 3600, as the entry above advised, you can remove it. Set, it still decides, for every chat.
+- Where: `model/cache_lifetime.py` (new) reads the lifetime and follows the API's cache from one request to the next; `session/chain.py` and `session/store.py` keep it with each branch (one new nullable column, `branches.cache_seconds`) and find the chat's latest request (`last_use`); `plan/policy.py` has the break and its wording; `plan/cost.py` and `config.py` the price.
+- Found on the way: one request alone doesn't say how long a chat is kept. In a one-hour chat, Claude Code's recap and `/compact` ask for five minutes. That's why Liber remembers the lifetime.
+- Tests: `tests/test_cache_lifetime.py`, 77 cases, all offline. Each fix had failing tests first (33 of the first 67 cases failed before the break and the price were built). Then each rule was broken on purpose, one at a time (42 ways), and a test fails for every one.
+- Random chats through Liber's request path, next to a cache that follows the documented rules, with a waiting plan in each (turns, tool calls, recaps, `/btw`, `/compact`, rewinds, breaks, changes of lifetime). On `main`, 71 of 218 plans applied while the chat was still cached. Now none of 524 did. This check found the branch problem.
+- Checked end to end, offline: the interactive Claude Code 2.1.358 → `liber serve` → a stand-in API, with made-up logins. Each break was simulated by moving back the time the chat was last used. Every chat had a waiting plan:
+
+  | Chat | Before (`main`) | Now |
+  |---|---|---|
+  | Subscription: a recap after 3 minutes, the user back 20 minutes later | plan applied | still waiting |
+  | The same chat, after another break of 61 minutes | (already applied) | plan applied |
+  | Subscription: `/compact` after 20 minutes | plan applied | still waiting |
+  | API key: `/btw`, a recap 4 minutes later, the user back after 4 more | plan applied | still waiting |
+  | API key: the user back after 6 minutes | plan applied | plan applied |
+
+- Cost on the request path: about 0.2 ms, for one more read by index. Tier 1, seven runs each: 3.4 → 3.6 ms for the median request, 4.9 → 5.1 ms at the 95th percentile (the budget is 20 ms). Reading the markers takes about 0.1 ms in a chat with 1,500 content blocks.
+- Review: independent reviewer run twice. Fixed: for a chat from before this change, a recap could fix the lifetime at five minutes; markers inside a tool result weren't read; two statements in the docs were too strong. Not changed: the button "Apply when the cache has expired" (the owner's wording, ADR 0020). With a setting shorter than the lifetime it isn't true, but the line under it says what happens.
+- **Not verified on the real API:** that a request asking for five minutes renews a one-hour entry for another hour (the docs don't say). If it doesn't, a plan waits longer than it needs to.
+- **Know this:** on a subscription, Claude Code compacts a chat of 200,000 tokens or more by itself after about an hour, if it's left open. That is just before the cache expires, so a plan waiting in that chat doesn't take effect. The README says what to do.
+- **Proposed follow-ups (owner to decide):**
+  - A consult copies the chat's cache markers. In a one-hour chat, the worker's key then pays 2 times the input price to write the whole chat, not 1.25 times. Consults could ask for five minutes instead.
+  - The suggestion could say when Claude Code will compact the chat first (last point above).
+- Next step: step 1 of ADR 0030 (the calculator), as its own PR (not started). The rule it was waiting for is fixed now. It's the owner's to start.

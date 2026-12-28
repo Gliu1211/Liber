@@ -26,6 +26,12 @@ class Rates(BaseModel):
     # what comes out. Optional, so a price table set in LIBER_PRICING before it existed still loads.
     output: float | None = None
 
+    @property
+    def cache_write_1h(self) -> float:
+        """Writing to the 1-hour prompt cache. Twice the input price, for every model on the price list, so
+        it isn't a field of its own (docs/decisions/0031)."""
+        return 2 * self.input
+
 
 class LongPromptRates(Rates):
     above_tokens: int  # these rates apply to requests with more input tokens than this
@@ -44,7 +50,7 @@ class ModelPrice(Rates):
 
 
 # §6: "pricing ratios come from a user-editable config table, not hard-coded claims". Every rate is
-# Anthropic's published one as of 2026-12-26 (https://platform.claude.com/docs/en/about-claude/pricing;
+# Anthropic's published one as of 2026-12-28 (https://platform.claude.com/docs/en/about-claude/pricing;
 # cache_write is the 5-minute one). Check the current price list; LIBER_PRICING (JSON) replaces the
 # whole table. Keys are model id prefixes; the longest matching one is used, so a point release priced
 # differently from its base model needs its own entry (cache reads aren't always 0.1 x input).
@@ -133,8 +139,9 @@ class Settings(BaseSettings):
     wal_checkpoint_seconds: float = Field(default=DEFAULT_WAL_CHECKPOINT_SECONDS, gt=0)
 
     # §6 break points (plan/policy.py). Idle: a pending plan version is applied on the next new
-    # turn once the conversation was idle longer than the provider's prompt-cache lifetime.
-    idle_apply_seconds: float = Field(default=300.0, gt=0)
+    # turn once the conversation was idle this long. None: longer than the provider keeps it in its
+    # prompt cache, five minutes or one hour as the client asks (docs/decisions/0031).
+    idle_apply_seconds: float | None = Field(default=None, gt=0)
     # Threshold: requests filling more than their model's share of the context window are flagged
     # (context_thresholds, per model; context_threshold for a model with a window but no entry).
     # With threshold_auto_apply (v1: off), the worker creates the suggested plan for a chat past it

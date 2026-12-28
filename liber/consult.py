@@ -444,5 +444,9 @@ def usage_line(usage: Any, model: str, pricing: dict[str, ModelPrice]) -> str:
     if price is None:
         return line + "."
     rates = price.rates_for(uncached + read + written)
-    dollars = (uncached * rates.input + read * rates.cache_read + written * rates.cache_write) / 1_000_000
+    # A consult has the chat's own cache markers, so it can write to the 1-hour cache, which costs more.
+    created = usage.get("cache_creation")
+    for_an_hour = int(created.get("ephemeral_1h_input_tokens") or 0) if isinstance(created, dict) else 0
+    writes = (written - for_an_hour) * rates.cache_write + for_an_hour * rates.cache_write_1h
+    dollars = (uncached * rates.input + read * rates.cache_read + writes) / 1_000_000
     return line + f"; input cost about ${dollars:.4f} (output not priced)."

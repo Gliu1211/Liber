@@ -182,7 +182,7 @@ If validation fails → forward the original request and record the failure.
 Edits move from pending to applied only at a **break point**, and only when the request ends at a **clean turn boundary**: its latest message is a user turn with no `tool_result` blocks (ADR 0004 A1). System messages after that turn are looked past, here and when finding the in-flight tool loop (§5): Claude Code adds them to the turn they follow. Otherwise the plan stays pending until the next clean boundary. The break points are:
 1. **User clicks Apply** in the dashboard.
 2. **Threshold:** context exceeds a configurable share of the window, set per model (default 70% for 200k windows, 20% for 1M windows). v1 behavior: the dashboard marks the chat and shows the suggested plan; auto-apply is **opt-in**, and creates and applies the suggested plan ([ADR 0020](docs/decisions/0020-suggested-plans.md)).
-3. **Idle:** the session has been idle longer than the provider's cache lifetime (configurable, default 5 minutes) — the cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
+3. **Idle:** the session has been idle, on all its branches, longer than the provider keeps it in its prompt cache: 5 minutes or 1 hour, as the client asks in its cache markers ([ADR 0031](docs/decisions/0031-use-the-cache-lifetime-the-client-asks-for.md)), unless the user set a time (`LIBER_IDLE_APPLY_SECONDS`). The cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
 
 Only one other thing changes the version in effect: the API rejecting it while it is on trial (§4).
 
@@ -190,7 +190,7 @@ Only one other thing changes the version in effect: the API rejecting it while i
 
 Early edits (anything before the frozen/live boundary) trigger a **major compaction** and the dashboard shows, before applying:
 - tokens that will be reprocessed, estimated one-time cost, estimated per-turn savings, and the payback period in turns.
-- Pricing ratios come from a user-editable config table, not hard-coded claims.
+- Pricing ratios come from a user-editable config table, not hard-coded claims. The one-time cost is for the cache the chat uses: writing to the 1-hour cache costs more than to the 5-minute one.
 
 **A plan must make requests smaller** (owner, 2026-11-06). `liber plan create` estimates the request size with the applied version and with the new one (the same estimate `liber plan show` prints; thinking isn't counted on either side: a conservative choice by the owner, 2026-11-09, since leaving it out wasn't a measurable saving in one Tier 2 task, pending a `count_tokens` check) and refuses the new version unless it is smaller. Every compaction costs a cache restart and drops older reasoning; one that saves nothing isn't worth it. Typical cases: a summary of short exchanges, or offloading an item smaller than its pointer note.
 
@@ -305,6 +305,7 @@ liber/
     items.py          Item, Operation, Plan models
     anthropic.py      parse() / render() for the Messages API
     setup.py          which blocks are the client's setup, kept through a summary (ADR 0025)
+    cache_lifetime.py how long the provider keeps a chat in its prompt cache (§6, ADR 0031)
     validate.py       validity rules (§5)
   session/
     chain.py          canonicalization + hash chain (D7)

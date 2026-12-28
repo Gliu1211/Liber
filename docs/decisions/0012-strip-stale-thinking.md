@@ -1,6 +1,7 @@
 # 0012: Leave out stale thinking; `drop_block` only as a safety net
 
-- Status: Accepted (owner, 2026-11-04)
+- Status: Accepted (owner, 2026-11-04); amended by [ADR 0031](0031-use-the-cache-lifetime-the-client-asks-for.md) (idle time counts from the chat's
+  latest request on any branch)
 - Date: 2026-11-04
 
 ## Context
