@@ -105,6 +105,7 @@ For `POST /v1/messages`:
 4. **Render**: apply the session's *currently applied* edit plan → new request body (frozen blocks + transformed live region).
 5. **Validate** the rendered body (§5). If invalid, log the error and **fall back to forwarding the original request unmodified** — Liber must never break the user's session.
 6. **Forward** upstream with streaming; pass every SSE event straight back to the client as it arrives.
+   - If the request used a plan version the API hasn't accepted yet, the answer's status is acted on first (§4 "On trial"): Liber notes that the version was accepted, or goes back. When it went back, the answer also gets `x-should-retry: true`, since the same request now goes out without the rejected version. Liber never repeats a request itself.
 7. **Record** while streaming: reassemble the assistant reply into items, store the `usage` numbers (tokens, cache reads vs writes) and latency.
 
 All other endpoints (e.g. token counting, model listing) are passed through unchanged.
@@ -147,6 +148,11 @@ Every content unit becomes an `Item`:
 ### Edit plans
 - A plan is an ordered, versioned list of operations per session. Versions are immutable; undo = revert to a previous version.
 - **Pending plan** (edited in the dashboard) vs **applied plan** (used by the proxy). Pending becomes applied only at a break point (§6).
+- **On trial** ([ADR 0027](docs/decisions/0027-go-back-when-the-api-rejects-a-plan.md)): a version is on trial from when it takes effect until the API accepts it. Meanwhile Liber keeps the last state the API accepted: which version was in effect, and since which message. An undo is on trial too.
+  - **Accepted:** the API answers a request that used the version with a 2xx. If noting that failed, a reply in the chat shows it too, if the version fits that chat and the reply answers a user message Liber first saw since the version took effect. From then on, a 400 changes nothing.
+  - **Rejected:** the API answers a request that used it with a 400. Liber puts the kept state back, so the chat goes on as if the version had never been there, and drops a version still pending.
+  - Any other answer says nothing about the version. Nor does the answer to a fallback, or to a request in a tool loop: a loop goes on the way it began (§6).
+  - A request the version doesn't fit (the user went back in the chat, say) goes out as the kept state has it. So going back never changes what a reply was written after.
 
 ### Format adapters
 `parse(request) → items` and `render(items, plan) → request` are the only format-specific code. Anthropic first; an OpenAI adapter implements the same pair later. For speed, `parse` can take the conversation's previous request and reuse its hashes for unchanged messages, with an identical result (ADR 0007).
@@ -178,13 +184,17 @@ Edits move from pending to applied only at a **break point**, and only when the 
 2. **Threshold:** context exceeds a configurable share of the window, set per model (default 70% for 200k windows, 20% for 1M windows). v1 behavior: the dashboard marks the chat and shows the suggested plan; auto-apply is **opt-in**, and creates and applies the suggested plan ([ADR 0020](docs/decisions/0020-suggested-plans.md)).
 3. **Idle:** the session has been idle longer than the provider's cache lifetime (configurable, default 5 minutes) — the cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
 
+Only one other thing changes the version in effect: the API rejecting it while it is on trial (§4).
+
+**A tool loop goes on the way it began.** When the version in effect changes on one branch of a chat, a loop already running on another branch keeps the version its turn began with, because its reasoning was written after that. Liber remembers this in memory only (`RecentTurns` in `plan/policy.py`).
+
 Early edits (anything before the frozen/live boundary) trigger a **major compaction** and the dashboard shows, before applying:
 - tokens that will be reprocessed, estimated one-time cost, estimated per-turn savings, and the payback period in turns.
 - Pricing ratios come from a user-editable config table, not hard-coded claims.
 
 **A plan must make requests smaller** (owner, 2026-11-06). `liber plan create` estimates the request size with the applied version and with the new one (the same estimate `liber plan show` prints; thinking isn't counted on either side: a conservative choice by the owner, 2026-11-09, since leaving it out wasn't a measurable saving in one Tier 2 task, pending a `count_tokens` check) and refuses the new version unless it is smaller. Every compaction costs a cache restart and drops older reasoning; one that saves nothing isn't worth it. Typical cases: a summary of short exchanges, or offloading an item smaller than its pointer note.
 
-**Suggested plans** ([ADR 0020](docs/decisions/0020-suggested-plans.md)). Liber proposes a summary whenever one would save enough, not only past the threshold. The proposal summarizes the oldest part of the live region, keeps the newest turns up to a token budget, and covers only what the worker has summarized. It is a dry run of `create`, so it passes the same checks. The user accepts it to apply after the next break (the idle break point: no extra cache cost) or at the next turn. Nothing about it is stored.
+**Suggested plans** ([ADR 0020](docs/decisions/0020-suggested-plans.md)). Liber proposes a summary whenever one would save enough, not only past the threshold. The proposal summarizes the oldest part of the live region, keeps the newest turns up to a token budget, and covers only what the worker has summarized. It is a dry run of `create`, so it passes the same checks. The user accepts it to apply after the next break (the idle break point: no extra cache cost) or at the next turn. Nothing about it is stored. After the API rejects a plan (§4), Liber suggests and auto-applies nothing until another version takes effect, since it would be the same plan again.
 
 Optional v1 auto-rules (off by default, deterministic, no LLM): e.g. "offload tool results larger than N tokens that are older than K turns".
 
@@ -200,7 +210,7 @@ Optional v1 auto-rules (off by default, deterministic, no LLM): e.g. "offload to
 ## 8. Storage
 
 - SQLite database under `~/.liber/liber.db`; blobs under `~/.liber/blobs/<hash[:2]>/<hash>`.
-- Tables (initial): `sessions`, `chain_nodes` (hash chain / branches), `items`, `plans`, `plan_versions`, `frozen_blocks`, `content_cache`, `requests` (usage, latency, validation result).
+- Tables (initial): `sessions`, `chain_nodes` (hash chain / branches), `items`, `plans` (which version is applied or pending; during a trial, also the state to go back to, §4), `plan_versions`, `frozen_blocks`, `content_cache`, `requests` (usage, latency, validation result, whether the API rejected the plan version).
 - Migrations via Alembic once the schema settles; plain `create_all` is fine for the first sessions.
 
 ---
@@ -219,6 +229,7 @@ A background asyncio task (same process in v1) that processes new items:
 - Session list (with branches), item table: role, kind, tokens, topic, status.
 - Topic map: items grouped by topic with token totals.
 - Select items/ranges → offload / summarize / delete → **pending plan** with cost/payback preview → Apply → undo via version history.
+- If the API rejected a plan version: which one, what the chat went back to and the API's message, until another version takes effect (§4).
 - Per-session chart of input tokens, cache reads vs writes over time, with what Liber did with each request.
 - Context meter per session: how full the window was on the latest request as sent (the API's count), what's left, and about how much it would be without Liber ([ADR 0019](docs/decisions/0019-context-meter.md)).
 
@@ -230,7 +241,7 @@ A background asyncio task (same process in v1) that processes new items:
 - Never store or log credential headers.
 - Context often contains code and secrets: everything stays local; nothing is sent anywhere except the upstream provider the client already uses (and the summarizer model the user configures).
 - **Cross-chat consults** ([ADR 0024](docs/decisions/0024-cross-chat-consults.md)) add one outbound call, from `liber mcp`, never from the proxy's request path. `liber_ask_chat` sends a named chat's own rendered context plus another chat's question to the same upstream, with the worker's key (`LIBER_WORKER_API_KEY`), never a client's. Only chats the owner has named (`liber name`) can be asked; the answer goes only to the MCP client that asked, and nothing is written to the chat asked.
-- Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and the blobs of offloaded and summarized originals are always stored, because compaction and recall need them (owner, 2026-11-06, ADR 0013; ADR 0021). `liber purge` deletes all stored data, all of these included; `liber purge --session ID` deletes one session's, keeping only originals another session also has, then vacuums the database so the deleted text doesn't stay in free pages ([ADR 0023](docs/decisions/0023-liber-purge.md)). It runs only while the proxy is stopped.
+- Recording request bodies is on by default for undo/evals and can be disabled with `LIBER_RECORD_BODIES=false`. That setting covers request/response bodies only: summaries, exact token counts, plan versions and the blobs of offloaded and summarized originals are always stored, because compaction and recall need them (owner, 2026-11-06, ADR 0013; ADR 0021). An API error's message can quote the conversation, so it counts as part of the response body: elsewhere in the database, and in the log, an error is named only by its type. (Until 2026-12-28 the message was stored with the request's error too, whatever the setting. Rows from before then keep it until they are purged.) `liber purge` deletes all stored data, all of these included; `liber purge --session ID` deletes one session's, keeping only originals another session also has, then vacuums the database so the deleted text doesn't stay in free pages ([ADR 0023](docs/decisions/0023-liber-purge.md)). It runs only while the proxy is stopped.
 - Independently of recording, the running proxy keeps the latest decoded request of up to 8 recent conversations in memory (ADR 0007); nothing of it is written to disk.
 
 ---
@@ -302,6 +313,7 @@ liber/
   plan/
     apply.py          render plan onto items, frozen blocks (D8)
     versions.py       immutable plan versions, pending vs applied, undo (§4)
+    trial.py          a version on trial: the API accepts it, or Liber goes back (§4, ADR 0027)
     policy.py         break points, minor/major compaction (§6)
     cost.py           reprocess/payback estimates
     commands.py       `liber plan show|create|apply|undo` (until the dashboard)

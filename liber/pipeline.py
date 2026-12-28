@@ -11,10 +11,13 @@ For every POST /v1/messages, `prepare()` decides which bytes go upstream:
        version takes effect at a break point       plan/apply.py)
        (asked for, idle, threshold) on a clean
        turn, else the applied one; a version that
-       doesn't fit is skipped (edit_skipped says why)
+       doesn't fit is skipped (edit_skipped says why);
+       a tool loop goes on the way it began
     4. validate the rendered request             (model/validate.py)
     5. keep thinking valid in an edited request  (plan/thinking.py, ADR 0004, 0012)
-    6. choose what to send:
+    6. if the version sent is still on trial, say
+       so: the API's answer decides about it     (plan/trial.py, ADR 0027)
+    7. choose what to send:
          "passthrough"  nothing changed, or the  -> the client's exact bytes
                         edit can't be sent
          "rendered"     something changed        -> the rendered request, and the beta header
@@ -36,16 +39,17 @@ unchanged (`add_fallback_opt_in`).
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import structlog
 
 from liber.model.anthropic import ParsedRequest, RecentRequests, RequestShapeError, parse, render
 from liber.model.items import Item, Kind, OperationKind, Plan
-from liber.model.validate import Violation, through_last_turn, validate
+from liber.model.validate import Violation, in_flight_tool_loop_start, through_last_turn, validate
 from liber.plan import policy, thinking, versions
 from liber.plan.apply import PlanNotApplicable
+from liber.plan.trial import Trial
 from liber.session.chain import identify
 from liber.session.store import Store, StoreBusy
 
@@ -71,6 +75,8 @@ class Prepared:
     plan: Plan | None = None  # that version's plan, for originals()
     edit_skipped: str | None = None  # why a plan wasn't used, or its edit wasn't sent
     betas: tuple[str, ...] = ()  # beta values to merge into the anthropic-beta header (edited requests)
+    # Set if the request goes out as a plan version on trial has it: the answer decides (ADR 0027).
+    trial: Trial | None = None
     context_share: float | None = None  # estimated share of the model's context window (§6)
     parsed: ParsedRequest | None = None  # the client's request as items, for the background worker (§9)
 
@@ -100,13 +106,17 @@ async def prepare(
     raw_body: bytes,
     recent: RecentRequests | None = None,
     plan_policy: policy.PlanPolicy = policy.DEFAULT_POLICY,
+    turns: policy.RecentTurns | None = None,
 ) -> Prepared:
     """Run §3 steps 2-5 on a request body. Never raises; falls back to `raw_body` on any problem.
 
     `recent`: the app's cache of recent conversations, so only new messages are hashed (ADR 0007).
     Without it every message is hashed, with the same result. `plan_policy`: §6's break points.
+    `turns`: the app's memory of how the latest turns were sent, so a tool loop goes on that way.
+    Without it (the evals) nothing is remembered from one call to the next.
     """
     started = time.perf_counter()
+    turns = turns if turns is not None else policy.RecentTurns()
     prepared = Prepared(body=raw_body)
     edited_session = False  # known once the conversation is identified
     try:
@@ -123,6 +133,18 @@ async def prepare(
         prepared.parsed = parsed
         if recent is not None:
             recent.remember(parsed, replacing=previous)
+        messages = request["messages"]
+        # The message that began this turn: how many there are up to it, and its chain hash. The
+        # user's, not a system message after it (the tokens left, say): if the client ever drops or
+        # rewrites that one, the turn is still recognized.
+        loop_start = in_flight_tool_loop_start(messages)
+        count = through_last_turn(messages[:loop_start])
+        turn = (count, parsed.chain_hashes[count - 1]) if count else None
+        began_as = None
+        if turn and loop_start is not None:
+            began_as = turns.find(turn)
+        elif turn:
+            turns.forget(turn)  # it begins again, maybe another way: remembered below if that works out
         identity = await identify(store, parsed)
         prepared.session_id, prepared.branch_id = identity.session_id, identity.branch_id
         prepared.known_messages, prepared.new_messages = identity.known_messages, identity.new_messages
@@ -130,34 +152,45 @@ async def prepare(
         state = identity.plan
         # Liber has edited this session before: its fallbacks need the drop_block opt-in (rule 1).
         edited_session = state.activated_at is not None or state.applied.number > 0
-        messages = request["messages"]
         estimated_tokens = sum(item.tokens for item in parsed.items)
         prepared.context_share = policy.context_share(request.get("model"), estimated_tokens)
         pending_now = policy.pending_takes_effect(
             state, messages, plan_policy, identity.idle_seconds, prepared.context_share, request.get("model")
         )
-        decided = what_to_send(
-            parsed, policy.candidates(state, messages, parsed.chain_hashes, pending_now), reference, prepared
-        )
+        candidates = policy.candidates(state, messages, parsed.chain_hashes, pending_now, began_as)
+        decided = what_to_send(parsed, candidates, reference, prepared)
+
+        # A pending version takes effect once a request goes out as it renders it (an undo back to
+        # the empty plan included). Written before the body is chosen: if the write fails, the
+        # except below still sends the client's bytes.
+        if decided and decided[0].takes_effect and turn and identity.session_id:
+            number = decided[0].version.number
+            if not await versions.promote_pending(store, identity.session_id, number, turn, identity.seen_at):
+                # In the last few milliseconds another version was made, or the API rejected one for
+                # another request. This one can't take effect any more, and with it the reply wouldn't
+                # fit the next request. So once more, with the version that is in effect now.
+                state = await versions.load_state(store, identity.session_id)
+                candidates = policy.candidates(state, messages, parsed.chain_hashes, pending_now=False)
+                decided = what_to_send(parsed, candidates, reference, prepared)
+                prepared.edit_skipped = f"plan version {number} not used: replaced or rejected in the meantime"
         if decided is None:
             return finish(prepared, started, raw_body, edited_session)  # "fallback": prepared says why
         chosen, rendered, to_send = decided
         used = chosen.version
 
-        # A pending version takes effect once a request goes out as it renders it (an undo back to
-        # the empty plan included); not when its edit couldn't be sent. Written before the body is
-        # chosen: if the write fails, the except below still sends the client's bytes.
         sent_as_rendered = rendered == reference or to_send is not None
-        # Where the version takes effect: the user's message, not a system message after it (the
-        # tokens left, say). If the client ever drops or rewrites that one, the point still matches.
-        turn_end = through_last_turn(messages)
-        activation = (turn_end, parsed.chain_hashes[turn_end - 1]) if turn_end else None
-        if chosen.takes_effect and identity.session_id and activation and sent_as_rendered:
-            await versions.promote_pending(store, identity.session_id, used.number, activation)
-        elif needs_activation_point(state, used, messages) and identity.session_id and activation and to_send:
-            # A version applied before activation points were recorded (Session 4a): this clean
-            # turn left out all earlier thinking, so it can serve as the point from now on.
-            await versions.backfill_activation(store, identity.session_id, used.number, activation)
+        if sent_as_rendered and turn and identity.session_id:
+            if chosen.takes_effect:
+                prepared.trial = Trial(identity.session_id, used.number, *turn)
+            elif state.trial_started and used.number == state.applied.number and loop_start is None:
+                # It took effect on an earlier request, but the API hasn't accepted one with it yet. A
+                # request in a tool loop says nothing about it: the loop goes on the way it began.
+                prepared.trial = Trial(identity.session_id, used.number, state.activated_at, state.activated_hash)
+            elif needs_activation_point(state, used, messages) and to_send:
+                # A version applied before activation points were recorded (Session 4a): this clean
+                # turn left out all earlier thinking, so it can serve as the point from now on.
+                await versions.backfill_activation(store, identity.session_id, used.number, turn)
+            turns.remember(turn, chosen)
 
         if to_send is not None:
             prepared.outcome = "rendered"
@@ -169,6 +202,7 @@ async def prepare(
     except Exception as exc:
         # Whatever was decided before the failure: the client's own bytes and headers.
         prepared.outcome, prepared.body, prepared.betas = "fallback", raw_body, ()
+        prepared.trial = None
         prepared.error = describe_failure(exc)
     return finish(prepared, started, raw_body, edited_session)
 
@@ -185,11 +219,11 @@ def what_to_send(
     `prepared.error` says why. `prepared` also gets the version, the render, the betas and
     `edit_skipped`.
     """
+    prepared.edit_skipped = None  # prepare() can ask twice
     chosen, rendered, prepared.violations = render_with_plan(parsed, candidates, reference, prepared)
     prepared.rendered = rendered
     used = chosen.version
-    if used.number:
-        prepared.plan_version, prepared.plan = used.number, used.plan
+    prepared.plan_version, prepared.plan = (used.number, used.plan) if used.number else (None, None)
     if prepared.violations:
         return None
     untouched = used.plan.is_empty and chosen.stale_thinking_before == 0
@@ -203,6 +237,8 @@ def what_to_send(
         binding = thinking.bind_thinking(rendered)
         to_send, prepared.betas = binding.request, binding.betas
         prepared.edit_skipped = binding.reason or prepared.edit_skipped
+        if to_send is None:
+            chosen = replace(chosen, takes_effect=False)  # not sent, so a pending version stays pending
     return chosen, rendered, to_send
 
 

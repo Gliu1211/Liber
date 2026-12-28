@@ -11,6 +11,9 @@ version is *applied* (used on every request) and which is *pending* (made, not y
     undo    -> the applied version's parent becomes pending, apply requested: the next clean
                turn goes back to exactly the previous render
 
+A version that takes effect is on trial until the API has accepted it; if the API rejects it, Liber
+goes back by itself (plan/trial.py, ADR 0027).
+
 Version 0 is the empty plan and isn't stored. Plain SQL on the transaction's connection, like
 session/chain.py; the async functions run each step as one Store transaction.
 """
@@ -18,10 +21,10 @@ session/chain.py; the async functions run each step as one Store transaction.
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, TypeVar, cast
 
 import structlog
-from sqlalchemy import Connection, Table, func, select, update
+from sqlalchemy import Connection, Row, Table, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -30,6 +33,7 @@ from liber.model.items import Operation, Plan
 from liber.session.store import SQLITE_BUSY_TIMEOUT_MS, PlanStateRecord, PlanVersionRecord, Store, StoreBusy
 
 log = structlog.get_logger(__name__)
+T = TypeVar("T")
 
 
 class PlanError(Exception):
@@ -53,6 +57,18 @@ class PlanState:
     apply_requested: bool
     activated_at: int | None = None  # messages up to the user turn where `applied` took effect (ADR 0012)
     activated_hash: str | None = None  # chain hash of that user message
+    trial_started: datetime | None = None  # when `applied` took effect, until the API accepts it (plan/trial.py)
+    kept: "PlanState | None" = None  # during that trial: the last state the API accepted, to go back to
+    rejected: int | None = None  # the version the API rejected last, until another one takes effect
+
+    @property
+    def plan_rejected(self) -> bool:
+        """Was the version the API rejected last a plan, not an undo?
+
+        A new plan always gets the highest number so far, so after going back, the version in effect
+        has a lower one. An undo goes the other way: down to a version from before.
+        """
+        return self.rejected is not None and self.rejected > self.applied.number
 
 
 NO_PLAN = PlanState(applied=EMPTY, pending=None, apply_requested=False)
@@ -61,14 +77,34 @@ NO_PLAN = PlanState(applied=EMPTY, pending=None, apply_requested=False)
 # --- Inside a transaction -----------------------------------------------------------------------
 
 
+def state_row(db: Connection, session_id: str) -> Row[Any] | None:
+    """The session's `plans` row (store.PlanStateRecord), as stored; None if it never had a plan."""
+    return db.execute(select(PlanStateRecord.__table__).where(PlanStateRecord.session_id == session_id)).first()
+
+
+def update_state(db: Connection, session_id: str, now: datetime, **values: Any) -> None:
+    db.execute(update(PlanStateRecord).where(PlanStateRecord.session_id == session_id).values(updated_at=now, **values))
+
+
 def read_state(db: Connection, session_id: str) -> PlanState:
     """The session's applied and pending versions (NO_PLAN if it never had a plan)."""
-    row = db.execute(select(PlanStateRecord.__table__).where(PlanStateRecord.session_id == session_id)).first()
+    row = state_row(db, session_id)
     if row is None:
         return NO_PLAN
-    pending = read_version(db, session_id, row.pending_version) if row.pending_version is not None else None
-    applied = read_version(db, session_id, row.applied_version)
-    return PlanState(applied, pending, row.apply_requested, row.activated_at, row.activated_hash)
+    kept = None
+    if row.trial_started is not None:
+        kept_version = read_version(db, session_id, row.kept_version)
+        kept = PlanState(kept_version, None, False, row.kept_activated_at, row.kept_activated_hash)
+    return PlanState(
+        applied=read_version(db, session_id, row.applied_version),
+        pending=read_version(db, session_id, row.pending_version) if row.pending_version is not None else None,
+        apply_requested=row.apply_requested,
+        activated_at=row.activated_at,
+        activated_hash=row.activated_hash,
+        trial_started=row.trial_started,
+        kept=kept,
+        rejected=row.rejected_version,
+    )
 
 
 def read_state_or_no_plan(db: Connection, session_id: str) -> PlanState:
@@ -134,26 +170,48 @@ def request_undo(db: Connection, session_id: str, now: datetime) -> PlanVersion:
     return previous
 
 
-def promote(db: Connection, session_id: str, version: int, activation: tuple[int, str], now: datetime) -> None:
-    """Make the pending `version` the applied one (a no-op if someone else already did).
+def promote(db: Connection, session_id: str, version: int, activation: tuple[int, str], now: datetime) -> bool:
+    """Make the pending `version` the applied one.
+
+    Returns whether it is in effect now: also if another request put it in effect first, but not if
+    another version was made in the few milliseconds since this request was identified.
 
     `activation`: how many messages there are up to the user turn it takes effect on, and that
     message's chain hash. Thinking from before that point was produced against another rendering,
     so later requests leave it out (ADR 0012).
+
+    It's on trial from `now`, the time its first request was identified. The state it replaces is
+    kept, to go back to, unless that one was still on trial too: then the older kept state stays,
+    since that's the last one the API accepted (plan/trial.py).
     """
+    row = state_row(db, session_id)
+    if row is None:
+        return False
+    if row.pending_version != version:
+        in_effect: int = row.applied_version
+        return in_effect == version
+    kept = {}
+    if row.trial_started is None:
+        kept = {
+            "kept_version": row.applied_version,
+            "kept_activated_at": row.activated_at,
+            "kept_activated_hash": row.activated_hash,
+        }
     at_messages, last_hash = activation
-    db.execute(
-        update(PlanStateRecord)
-        .where(PlanStateRecord.session_id == session_id, PlanStateRecord.pending_version == version)
-        .values(
-            applied_version=version,
-            pending_version=None,
-            apply_requested=False,
-            activated_at=at_messages,
-            activated_hash=last_hash,
-            updated_at=now,
-        )
+    update_state(
+        db,
+        session_id,
+        now,
+        applied_version=version,
+        pending_version=None,
+        apply_requested=False,
+        activated_at=at_messages,
+        activated_hash=last_hash,
+        trial_started=now,
+        rejected_version=None,
+        **kept,
     )
+    return True
 
 
 def record_activation(
@@ -206,10 +264,17 @@ async def undo(store: Store, session_id: str) -> PlanVersion:
     return await store.run(lambda db: request_undo(db.connection(), session_id, now), immediate=True)
 
 
-async def promote_pending(store: Store, session_id: str, version: int, activation: tuple[int, str]) -> None:
-    """On the request path: as short a wait for the write lock as identification's (§3 budget)."""
-    now = datetime.now(UTC)
-    await write_on_request_path(store, lambda db: promote(db.connection(), session_id, version, activation, now))
+async def promote_pending(
+    store: Store, session_id: str, version: int, activation: tuple[int, str], seen_at: datetime
+) -> bool:
+    """On the request path: as short a wait for the write lock as identification's (§3 budget).
+
+    `seen_at`: when this request was identified, not a clock reading of its own. Its new messages
+    were stored with the same time, which is how plan/trial.py recognises the reply to them.
+    """
+    return await write_on_request_path(
+        store, lambda db: promote(db.connection(), session_id, version, activation, seen_at)
+    )
 
 
 async def backfill_activation(store: Store, session_id: str, version: int, activation: tuple[int, str]) -> None:
@@ -219,9 +284,9 @@ async def backfill_activation(store: Store, session_id: str, version: int, activ
     )
 
 
-async def write_on_request_path(store: Store, work: Callable[[Session], None]) -> None:
+async def write_on_request_path(store: Store, work: Callable[[Session], T]) -> T:
     try:
-        await store.run(work, busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS, immediate=True)
+        return await store.run(work, busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS, immediate=True)
     except OperationalError as exc:
         if "locked" in str(exc.orig) or "busy" in str(exc.orig):
             raise StoreBusy("the database is locked by another writer") from exc

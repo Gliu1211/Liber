@@ -38,6 +38,7 @@
 {% endif %}
 
 <div class="panel">
+  {% for line in rejection %}<p class="error">{{ line }}</p>{% endfor %}
   <p>applied plan version: {{ view.state.applied.number }}
   {% if view.state.pending %}
   · pending plan version: {{ view.state.pending.number }}{% if view.state.apply_requested %}, applies at the next clean turn{% else %}, not requested yet{% endif %}

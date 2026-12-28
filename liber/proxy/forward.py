@@ -9,7 +9,9 @@ chunk by chunk as they arrive. The only headers that change:
 - `host` and `content-length` are recomputed by httpx for the upstream connection;
 - `accept-encoding` becomes `identity` (see docs/decisions/0001);
 - on a request Liber edited, `anthropic-beta` gains the values the edit needs (ADR 0004), added
-  to the client's own.
+  to the client's own;
+- on the answer that made Liber take a plan version back, `x-should-retry` becomes `true`: the same
+  request now goes out without that version (ADR 0027).
 
 Headers are handled as raw bytes throughout. Decoding them to text and back can fail or change
 bytes for non-ASCII values, and the proxy has no reason to interpret them.
@@ -194,12 +196,22 @@ async def relay(
             await upstream.aclose()
 
 
-def streaming_response(upstream: httpx.Response, body: AsyncIterator[bytes]) -> StreamingResponse:
-    """A response with the upstream's status and headers whose body is `body` (from `relay`)."""
+def streaming_response(
+    upstream: httpx.Response, body: AsyncIterator[bytes], try_again: bool = False
+) -> StreamingResponse:
+    """A response with the upstream's status and headers whose body is `body` (from `relay`).
+
+    `try_again`: tell the client to repeat the request, whatever the upstream said about that (it can
+    send `false` with a 400). Anthropic's SDKs and Claude Code follow this header (ADR 0027).
+    """
     response = StreamingResponse(body, status_code=upstream.status_code)
+    headers = client_response_headers(upstream.headers.raw)
+    if try_again:
+        headers = [(name, value) for name, value in headers if name != b"x-should-retry"]
+        headers.append((b"x-should-retry", b"true"))
     # Set the raw (name, value) byte pairs directly: keeps repeated headers such as set-cookie
     # and never re-encodes a value.
-    response.raw_headers = client_response_headers(upstream.headers.raw)
+    response.raw_headers = headers
     return response
 
 

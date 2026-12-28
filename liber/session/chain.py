@@ -36,7 +36,10 @@ from sqlalchemy import Connection, Table, bindparam, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from liber.model.items import Role
 from liber.model.setup import setup_by_item
+from liber.plan import trial
+from liber.plan.policy import at_clean_turn_boundary
 from liber.plan.versions import NO_PLAN, PlanState, read_state_or_no_plan
 from liber.session.store import (
     SQLITE_BUSY_TIMEOUT_MS,
@@ -242,6 +245,7 @@ class Identity:
     branch_id: str | None
     known_messages: int  # length of the longest stored prefix
     new_messages: int  # messages after it, registered by this request
+    seen_at: datetime  # when it was identified; stored with its new messages and its branch
     new_session: bool = False
     new_branch: bool = False
     parent_branch_id: str | None = None  # the branch's parent (None for a session's first branch)
@@ -270,9 +274,9 @@ async def identify(store: Store, parsed: "ParsedRequest") -> Identity:
     Neither wait is allowed to be long: if the database is busy, StoreBusy is raised and the
     pipeline forwards the request untouched.
     """
-    if not parsed.chain_hashes:
-        return Identity(session_id=None, branch_id=None, known_messages=0, new_messages=0)
     now = datetime.now(UTC)
+    if not parsed.chain_hashes:
+        return Identity(session_id=None, branch_id=None, known_messages=0, new_messages=0, seen_at=now)
     try:
         async with asyncio.timeout(LOCK_WAIT_SECONDS):
             await store.lock.acquire()
@@ -331,16 +335,32 @@ def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime) ->
     if known < len(hashes):
         register_new_messages(db, parsed, known, session_id, branch_id, now)
 
+    plan = NO_PLAN if new_session else read_state_or_no_plan(db, session_id)
+    reply_next = known < len(hashes) and parsed.messages[known].role is Role.ASSISTANT
+    if (
+        plan.trial_started is not None
+        and deepest is not None
+        and reply_next
+        and at_clean_turn_boundary(parsed.original["messages"][:known])
+    ):
+        # A plan version is on trial, and the first new message is the reply to the last known turn:
+        # that can show that the API accepted the version (plan/trial.py). Not a reply to tool
+        # results: that loop goes on the way it began, maybe without the version. In this
+        # transaction, so it can't be lost by itself, and before another version takes effect.
+        item_ids = {item.id for item in parsed.items}
+        plan = trial.end_if_replied(db, session_id, plan, item_ids, deepest.created_at, now)
+
     return Identity(
         session_id=session_id,
         branch_id=branch_id,
         known_messages=known,
         new_messages=len(hashes) - known,
+        seen_at=now,
         new_session=new_session,
         new_branch=new_branch,
         parent_branch_id=parent_branch_id,
         fork_depth=fork_depth,
-        plan=NO_PLAN if new_session else read_state_or_no_plan(db, session_id),
+        plan=plan,
         idle_seconds=idle_seconds,
     )
 

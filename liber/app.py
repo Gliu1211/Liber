@@ -8,8 +8,10 @@ Request path:
          validate, and choose the bytes to send  (§3 steps 2-5)
       3. hand the identified request to the background worker, without waiting (§9)
       4. forward those bytes upstream            (§3 step 6)
-      5. relay the response chunk by chunk, while ReplyCapture watches a copy
-      6. when the body ends, record the exchange (§3 step 7) in a background task
+      5. if a plan version is on trial, the answer's status decides about it: note that, or go
+         back to the state before it (ADR 0027), before the client gets the answer
+      6. relay the response chunk by chunk, while ReplyCapture watches a copy
+      7. when the body ends, record the exchange (§3 step 7) in a background task
 
     any other method/path
       forward and relay unchanged, no recording
@@ -21,7 +23,7 @@ failure in it is logged and the request still goes through.
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -38,8 +40,10 @@ from liber.log import configure_logging
 from liber.model.anthropic import ParsedRequest, RecentRequests
 from liber.model.items import Item
 from liber.pipeline import Prepared, prepare
-from liber.plan.policy import plan_policy
+from liber.plan import trial as trials
+from liber.plan.policy import RecentTurns, plan_policy
 from liber.plan.suggest import suggest_policy
+from liber.plan.trial import Trial
 from liber.proxy.forward import (
     create_upstream_client,
     describe,
@@ -99,6 +103,7 @@ def create_app(
     app.state.pending_writes = set()
     # The latest request of each recent conversation, so the next one only hashes what's new (ADR 0007).
     app.state.recent_requests = RecentRequests()
+    app.state.recent_turns = RecentTurns()  # how they were sent, so a tool loop goes on the way it began
     app.state.blobs = BlobStore(settings.blobs_dir)  # offloaded and summarized originals (§4, ADR 0021)
     # (session, plan version) pairs whose originals are stored, or being stored: every request of a
     # version replaces the same items, so they're written once, not on every request.
@@ -121,7 +126,9 @@ async def proxy_messages(request: Request) -> Response:
     body = await request.body()
 
     # §3 steps 2-5. prepare() never raises; on any problem it hands back the client's own bytes.
-    prepared = await prepare(app.state.store, body, app.state.recent_requests, app.state.plan_policy)
+    prepared = await prepare(
+        app.state.store, body, app.state.recent_requests, app.state.plan_policy, app.state.recent_turns
+    )
     record = start_record(request, body, prepared, settings.record_bodies)
     if prepared.plan_version:
         spawn_keep_originals(app, prepared)
@@ -137,9 +144,10 @@ async def proxy_messages(request: Request) -> Response:
         record.status_code = upstream.status_code
         record.upstream_request_id = upstream.headers.get("request-id")
         record.latency_ms = elapsed_ms(started)
+        try_again, unnoted = await settle_trial(app, prepared.trial, record)
         capture = ReplyCapture(upstream.headers.get("content-type", ""), upstream.headers.get("content-encoding"))
-        finish = recording_finisher(app, record, capture, started, prepared.parsed)
-        return streaming_response(upstream, relay(upstream, on_chunk=capture.feed, on_end=finish))
+        finish = recording_finisher(app, record, capture, started, prepared.parsed, unnoted)
+        return streaming_response(upstream, relay(upstream, on_chunk=capture.feed, on_end=finish), try_again)
     except Exception as exc:
         # Nothing has been sent to the client yet, so it can still get a clean error.
         await upstream.aclose()
@@ -175,6 +183,36 @@ async def proxy_other(request: Request) -> Response:
         log_forwarding_failure(request.url.path, exc)
         return gateway_error(exc)
     return streaming_response(upstream, relay(upstream))
+
+
+async def settle_trial(app: FastAPI, trial: Trial | None, record: RequestRecord) -> tuple[bool, Trial | None]:
+    """Act on the status of an answer to a request that used a plan version on trial (plan/trial.py).
+
+    Returns whether to tell the client to try again: only if the same request now goes out without
+    the rejected version. And the trial, if the API accepted the version but that couldn't be
+    written down. Never raises: the client gets its answer either way (hard rule 1).
+    """
+    if trial is None or record.status_code is None:
+        return False, None
+    about = {"session_id": trial.session_id, "plan_version": trial.version}
+    if 200 <= record.status_code < 300:
+        try:
+            await trials.note_accepted(app.state.store, trial)
+        except Exception as exc:
+            log.warning("plan_acceptance_not_noted", **about, error=type(exc).__name__)
+            return False, trial
+    elif record.status_code == 400:  # any other status says nothing about the version
+        try:
+            rejection = await trials.note_rejected(app.state.store, trial)
+        except Exception as exc:  # it stays on trial: the chat's next 400 tries again
+            log.warning("going_back_failed", **about, error=type(exc).__name__)
+            return False, None
+        if rejection.went_back:
+            record.plan_rejected = True
+            # Without the API's message: it can quote the conversation, which is never logged.
+            log.warning("plan_rejected", **about, now_on=rejection.in_effect, request_id=record.upstream_request_id)
+        return rejection.try_again, None
+    return False, None
 
 
 def forwarding_failed(
@@ -244,14 +282,24 @@ def request_summary(decoded: Any) -> tuple[str | None, bool | None]:
 
 
 def recording_finisher(
-    app: FastAPI, record: RequestRecord, capture: ReplyCapture, started: float, parsed: ParsedRequest | None
+    app: FastAPI,
+    record: RequestRecord,
+    capture: ReplyCapture,
+    started: float,
+    parsed: ParsedRequest | None,
+    unnoted: Trial | None = None,
 ) -> Callable[[str | None], None]:
-    """The `on_end` callback for relay(): completes the record once the body has ended."""
+    """The `on_end` callback for relay(): completes the record once the body has ended.
+
+    `unnoted`: a plan version the API accepted, if noting that failed (settle_trial): tried again now.
+    """
     keep_body: bool = app.state.settings.record_bodies
 
     def finish(relay_error: str | None) -> None:
         # Recording is best effort: a failure here is logged and must never affect the client.
         try:
+            if unnoted is not None:
+                spawn(app, _note_accepted_late(app, unnoted))
             record.duration_ms = elapsed_ms(started)
             fill_from_reply(record, capture.result(), keep_body)
             problems = [p for p in (relay_error, record.error) if p]
@@ -279,13 +327,30 @@ def elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 2)
 
 
-def spawn_write(app: FastAPI, record: RequestRecord, parsed: ParsedRequest | None) -> None:
-    """Save `record` in a background task, so the client's response never waits on the database."""
-    task = asyncio.create_task(_write(app, record, parsed))
+def spawn(app: FastAPI, write: Coroutine[Any, Any, None]) -> None:
+    """Run a database write in a background task, so the client's response never waits on it."""
+    task = asyncio.create_task(write)
     # Keep a reference until the task is done (asyncio only keeps weak references to tasks),
     # and so shutdown and tests can wait for pending writes.
     app.state.pending_writes.add(task)
     task.add_done_callback(app.state.pending_writes.discard)
+
+
+def spawn_write(app: FastAPI, record: RequestRecord, parsed: ParsedRequest | None) -> None:
+    """Save `record` in a background task."""
+    spawn(app, _write(app, record, parsed))
+
+
+async def _note_accepted_late(app: FastAPI, trial: Trial) -> None:
+    try:
+        await trials.note_accepted_late(app.state.store, trial)
+    except Exception as exc:  # the chat's next request can still show it (plan/trial.py)
+        log.warning(
+            "plan_acceptance_lost",
+            session_id=trial.session_id,
+            plan_version=trial.version,
+            error=type(exc).__name__,
+        )
 
 
 async def _write(app: FastAPI, record: RequestRecord, parsed: ParsedRequest | None) -> None:
@@ -337,9 +402,7 @@ def spawn_keep_originals(app: FastAPI, prepared: Prepared) -> None:
     originals = prepared.originals()
     if not originals:  # e.g. a plan that only deletes: nothing to store
         return
-    task = asyncio.create_task(_keep_originals(app, originals, version))
-    app.state.pending_writes.add(task)
-    task.add_done_callback(app.state.pending_writes.discard)
+    spawn(app, _keep_originals(app, originals, version))
 
 
 async def _keep_originals(app: FastAPI, originals: list[Item], version: tuple[str | None, int | None]) -> None:

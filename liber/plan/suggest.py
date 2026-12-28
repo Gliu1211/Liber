@@ -14,7 +14,9 @@ oldest part of the live region, chosen by fixed rules (no model call, nothing st
        restart and the reasoning it drops.
 
 It's worked out again whenever it's asked for, so it can't go stale. While a version is pending
-there is none: that version is what happens next.
+there is none: that version is what happens next. There is none after the API rejected a plan either,
+until another version takes effect (ADR 0027): it would be the same plan again, on every turn with
+auto-apply.
 
 Accepting it (`accept`) is the ordinary `create`, plus `apply` for "at the next turn". Left
 pending, the idle break point applies it after a break, when the prompt cache has expired and
@@ -107,6 +109,8 @@ def suggest_now(db: Session, session_id: str, rules: SuggestPolicy) -> Suggestio
     state = versions.read_state(db.connection(), session_id)
     if state.pending is not None:
         return NoSuggestion(f"plan version {state.pending.number} is pending: apply or undo it first")
+    if state.plan_rejected:
+        return NoSuggestion(commands.no_suggestion_after(state))
     items = commands.latest_branch_items(db, session_id)
     if not items:
         return NoSuggestion(f"no session {session_id}")

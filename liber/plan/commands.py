@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from liber.cache import exchanges
@@ -79,6 +79,7 @@ class SessionView:
     summaries: dict[str, ExchangeSummary]  # the worker's, by exchange key
     exact: dict[str, int]  # the worker's exact token counts, by exchange key
     estimate: cost.Estimate | None  # what applying the pending version costs and saves
+    api_said: str | None = None  # the API's message when it rejected `state.rejected`, if bodies are recorded
 
     @property
     def exact_exchanges(self) -> int:
@@ -104,12 +105,15 @@ async def session_view(
         return exact, exchanges.cached_summaries(db.connection(), keys, summarizer_id(summary_model))
 
     exact, summaries = await store.run(read)
+    api_said = None
+    if (rejected := state.rejected) is not None:
+        api_said = await store.run(lambda db: rejection_message(db, session_id, rejected))
     estimate = None
     if state.pending is not None:
         price = cost.price_for(model, pricing if pricing is not None else DEFAULT_PRICING)
         counted = cost.with_exact_counts(items, done, exact)
         estimate = cost.estimate(counted, state.applied.plan, state.pending.plan, price, state.activated_at)
-    return SessionView(session_id, items, state, model, done, summaries, exact, estimate)
+    return SessionView(session_id, items, state, model, done, summaries, exact, estimate, api_said)
 
 
 async def show(
@@ -134,6 +138,7 @@ async def show(
     view = await session_view(store, session_id, pricing, summary_model)
     state, keys = view.state, [exchange.key for exchange in view.exchanges]
     lines = [f"Session {session_id}", f"  applied plan version: {state.applied.number}"]
+    lines += [f"  {line}" for line in describe_rejection(view)]
     lines.append(
         f"  completed exchanges: {len(keys)}; summarized: {sum(key in view.summaries for key in keys)}; "
         f"exact token counts: {view.exact_exchanges}"
@@ -152,6 +157,47 @@ async def show(
         f"  {i.msg_index:>3} {i.block_index:>5} {i.role:10} {i.kind:12} {i.tokens:>6}  {i.id}" for i in view.items
     ]
     return "\n".join(lines)
+
+
+def describe_rejection(view: SessionView) -> list[str]:
+    """That the API rejected a plan version and where the chat is now, for `show` and the dashboard,
+    until another version takes effect (docs/decisions/0027). Nothing if it didn't."""
+    state = view.state
+    if state.rejected is None or state.rejected == state.applied.number:
+        return []  # the same version: an undo that stands (trial.go_back)
+    rejected, now = version_name(state.rejected), version_name(state.applied.number)
+    if state.plan_rejected:
+        line = f"The API rejected plan {rejected}, so this chat went back to {now}."
+    else:
+        line = f"The API rejected the undo to {rejected}, so this chat is still on {now}."
+    return [line, f"The API's message: {view.api_said}"] if view.api_said else [line]
+
+
+def version_name(number: int) -> str:
+    return f"version {number}" if number else "version 0 (no plan)"
+
+
+def rejection_message(db: Session, session_id: str, version: int) -> str | None:
+    """What the API said when it rejected the session's plan `version`, on one line; None if Liber
+    doesn't record bodies (LIBER_RECORD_BODIES), since the message can quote the conversation."""
+    query = (
+        select(RequestRecord.response_body)
+        .where(
+            RequestRecord.session_id == session_id,
+            RequestRecord.plan_rejected.is_(True),
+            func.coalesce(RequestRecord.plan_version, 0) == version,  # NULL: sent without a plan, after an undo
+        )
+        .order_by(RequestRecord.id.desc())
+    )
+    body = db.scalars(query).first()
+    try:
+        message = json.loads(body)["error"]["message"] if body else None
+    except (ValueError, RecursionError, TypeError, KeyError):  # some other form, e.g. a gateway's own error page
+        return None
+    if not isinstance(message, str):
+        return None
+    # `show` prints it to a terminal: no line breaks, and no control characters that could act there.
+    return "".join(c for c in " ".join(message.split()) if c.isprintable()) or None
 
 
 def describe_version(version: versions.PlanVersion, view: SessionView) -> list[str]:
@@ -276,15 +322,18 @@ async def create_suggested(
     A suggestion is only made with no version pending. If the user made one since (an open page,
     the worker's auto-apply racing an Apply), building on it would put their version live along
     with this one, without their Apply. So it's refused, inside the same write lock that creates
-    the version and, with `at_next_turn`, asks for this version, and no other, to be applied.
+    the version and, with `at_next_turn`, asks for this version, and no other, to be applied. The
+    same goes for a plan the API rejected since: a suggestion must not make it again (ADR 0027).
     """
     now = datetime.now(UTC)
     writer = SummaryWriter(summarizer_id(summary_model), carry_forward_reasoning, recall_hints=recall_hints)
 
     def write(db: Session) -> versions.PlanVersion:
-        pending = versions.read_state(db.connection(), session_id).pending
-        if pending is not None:
-            raise PlanError(f"plan version {pending.number} is pending now: apply or undo it first")
+        state = versions.read_state(db.connection(), session_id)
+        if state.pending is not None:
+            raise PlanError(f"plan version {state.pending.number} is pending now: apply or undo it first")
+        if state.plan_rejected:
+            raise PlanError(no_suggestion_after(state))
         operations = checked_operations(db, session_id, through, (), (), None, writer)
         version = versions.create_version(db.connection(), session_id, operations, now)
         if at_next_turn:
@@ -292,6 +341,14 @@ async def create_suggested(
         return version
 
     return await store.run(write, immediate=True)
+
+
+def no_suggestion_after(state: versions.PlanState) -> str:
+    """Why Liber suggests no plan after one was rejected (`state.plan_rejected`)."""
+    return (
+        f"the API rejected plan version {state.rejected}, so Liber suggests nothing until another version takes "
+        "effect; you can still make one yourself"
+    )
 
 
 def create_now(
