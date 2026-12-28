@@ -1018,3 +1018,22 @@ Template:
 - Cost: one database write (about 1.2 ms) before a version's first accepted answer is passed on. Nothing on other requests.
 - Not checked: the real API and its error texts, and other clients.
 - Idea for later, not started: undoing a version that got no answer could cost nothing. No reply was written with it, so Liber could put the kept state back, reasoning included. Now it costs what any undo costs (ADR 0012).
+
+## 2026-12-28 — Plan for measuring cost with prompt caching (ADR 0030)
+- Done, as the owner asked: [ADR 0030](decisions/0030-measure-cost-with-prompt-caching.md). Only the plan: no code, no paid runs.
+- **Owner decision (2026-12-28): ADR 0030 accepted** as written.
+  - Three steps: a calculator that follows the API's caching rules (offline); a check of it on the real API, run by the owner (about 40 requests, $2 to $2.50); then the owner's real chats, on their computer, numbers only.
+- Found while planning (details in the ADR):
+  - The same kind of plan can save or cost money. In scripted chats, Liber made the input 22% cheaper or 15% more expensive, depending on the chat and on how long the cache lives.
+  - With a Claude subscription, Claude Code asks for a one-hour cache, through Liber too. Liber assumes five minutes: in the price of a plan, and in the rule that applies a waiting plan after a break.
+  - On Opus 5.5 and 5.6, earlier reasoning is billed again on every request. Each token of it added 1.03 tokens to the next request's input (164 requests in tool loops), and it stayed after a new user message (39 of 39). This answers, from one chat's log, the question that the owner's choice of 2026-11-09 left open (don't count left-out reasoning as a saving yet).
+- How it was checked: throwaway scripts, all offline. Scripted chats through the real request path, against a stand-in API that keeps a cache by the documented rules; Claude Code 2.1.358 with made-up logins; and sizes and times from the log of one long Claude Code chat. The ADR quotes totals from that chat, nothing else.
+- Review: independent reviewer run on the plan. Fixed: step 2's pass rule was too loose to answer the question about frozen blocks; step 3 left out what it needs and what it assumes, and could have hidden chats where Liber causes a surprise; the extra output that uses up a saving is about 500 tokens per request, not 900.
+- make check: all its parts pass, run side by side: format, lint, types, 970 tests, Tier 1 gate (baseline untouched).
+- **Not known:** the ADR's three questions that only real requests can answer.
+- **Proposed follow-ups (owner to decide):**
+  - Use the cache lifetime that the client asks for (`ttl` on its cache markers), for the price of a plan and for the break after which a waiting plan applies. Until then, with a Claude subscription, set `LIBER_IDLE_APPLY_SECONDS=3600`.
+  - The estimate says "per turn" but means "per request". Say so, or multiply by the chat's requests per turn.
+  - Count left-out reasoning as a saving. The API reports its exact size with each reply (`usage.output_tokens_details.thinking_tokens`).
+  - ADR 0009 decided against a cache marker after the frozen blocks, because the client's own markers cover caching. By the docs, they don't when a second plan is applied, and the estimate assumes they do. The amounts are small (about 1,700 tokens in the scripted chat), so this can wait for step 2.
+- Next step: step 1 of ADR 0030, as its own PR (not started). The cache lifetime (first follow-up above) is best fixed before it; otherwise step 1 measures a rule that is about to change. That fix is still the owner's to decide.
