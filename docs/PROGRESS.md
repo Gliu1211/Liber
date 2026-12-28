@@ -976,3 +976,18 @@ Template:
   - More tasks, more of them with recall, and longer chats with several summaries, before any headline number.
   - Choosing pins automatically: new behaviour, so it needs an ADR. E's 100% is an upper bound, because its pins were chosen knowing the question.
 - Next step: the owner reruns the two tasks. For the product: build ADR 0027 (accepted, not started).
+
+## 2026-12-28 — ADR 0027 built: Liber goes back when the API rejects a plan
+- Done, as the owner asked: [ADR 0027](decisions/0027-go-back-when-the-api-rejects-a-plan.md).
+  - `plan/trial.py` (new): a version is on trial from when it takes effect until the API accepts it. `accept` and `go_back` act on the API's answer; `end_if_replied` finds a reply that shows the version was accepted, for when noting that failed.
+  - `versions.promote` starts the trial and keeps the last accepted state, in five new nullable columns on `plans`. In an older database, a version already in effect counts as accepted.
+  - `app.settle_trial` acts on the answer's status before the client gets the answer. After going back, the answer also says `x-should-retry: true`.
+  - No suggestion and no automatic plan after a rejected plan, until another version takes effect. `liber plan show` and the dashboard say what happened, with the API's message; `liber serve` logs a warning.
+- **Fix: the API's error message was always stored, and logged too,** also with `LIBER_RECORD_BODIES=false`. It can quote the conversation. ADR 0027 said it was left out, which was wrong. Outside the response body, an error is now recorded only by its type (a dated note in the ADR says so). The message of an error in the middle of a streamed reply is therefore no longer kept.
+- Decisions: the small ones are in the ADR's notes from building it. No new ADR.
+- Tests: `tests/test_going_back.py`, chats through the whole proxy against a stand-in API that checks reasoning as the real one does. Written first: 42 of the first 48 cases failed before the build. Then each rule was broken on purpose, one at a time, and a test fails for every one.
+- Checked end to end, offline, with made-up errors: Claude Code 2.1.358 → `liber serve` → the stand-in API. 11 chats on the command line and 3 on the interactive screen (Opus 5.6 and Haiku 4.5), and 2 with the Python SDK.
+  - Every chat went on after the rejection, except where the message itself was the reason. Without an earlier plan, every later request was exactly what the client had sent. The SDK with retries turned off showed one error, as the ADR says.
+  - On `main`, the same chats are stuck after a rejected plan: every later message fails.
+- Cost: one database write (about 1.2 ms) before a version's first accepted answer is passed on. Nothing on other requests.
+- Not checked: the real API and its error texts, and other clients.

@@ -209,7 +209,9 @@ class CapturedReply:
     body_text: str | None = None  # text to store as the response body (None = nothing usable)
     usage: Usage = field(default_factory=Usage)
     stop_reason: str | None = None
-    problem: str | None = None  # error type or parse problem worth recording, if any
+    # Error type or parse problem worth recording, if any. Logged, and stored even when bodies aren't
+    # recorded, so never the API's own message: it can quote the conversation.
+    problem: str | None = None
     # What the API changed in the request before the model saw it (ADR 0004 A4); None if absent.
     input_transformations: list[Any] | None = None
 
@@ -253,7 +255,7 @@ class ReplyCapture:
         message = self._assembler.message
         reply = CapturedReply(message=message, problem=self._failure or self._assembler.problem)
         if self._assembler.error is not None:
-            reply.problem = f"stream error event: {json.dumps(self._assembler.error)}"
+            reply.problem = f"stream error event: {error_type(self._assembler.error)}"
         if message is not None:
             reply.body_text = json.dumps(message, ensure_ascii=False)
             reply.stop_reason = message.get("stop_reason")
@@ -274,7 +276,7 @@ class ReplyCapture:
             reply.problem = "response body is not a JSON object"
             return reply
         if body.get("type") == "error":
-            reply.problem = f"upstream error: {json.dumps(body.get('error'))}"
+            reply.problem = f"upstream error: {error_type(body.get('error'))}"
         elif body.get("type") == "message":
             reply.message = body
             reply.stop_reason = body.get("stop_reason")
@@ -289,6 +291,12 @@ class ReplyCapture:
         except ValueError as exc:  # pydantic's ValidationError is a ValueError
             reply.problem = f"unexpected usage format: {exc}"
             return Usage()
+
+
+def error_type(error: Any) -> str:
+    """The type of an API error object, e.g. "invalid_request_error", without its message."""
+    kind = error.get("type") if isinstance(error, dict) else None
+    return kind if isinstance(kind, str) else "no type given"
 
 
 def transformations_of(message: dict[str, Any]) -> list[Any] | None:

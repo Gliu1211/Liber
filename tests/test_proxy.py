@@ -104,7 +104,7 @@ async def test_error_event_mid_stream_is_passed_through_and_recorded(
     assert response.content == body
     [row] = await records()
     assert row.input_tokens == 30
-    assert row.error is not None and "overloaded_error" in row.error
+    assert row.error == "stream error event: overloaded_error"
 
 
 async def test_unparseable_stream_still_reaches_client_unchanged(
@@ -209,7 +209,8 @@ async def test_upstream_errors_keep_status_body_and_headers(
 
     [row] = await records()
     assert row.status_code == status
-    assert row.error is not None and error_type in row.error
+    assert row.error == f"upstream error: {error_type}"
+    assert row.response_body == body.decode()  # the API's message is here, and only here
 
 
 @pytest.mark.parametrize(
@@ -394,6 +395,27 @@ async def test_recording_bodies_can_be_disabled(settings: Settings, upstream: Fa
     assert row.response_body is None
     # Usage is metadata, not content, so it is still recorded.
     assert row.output_tokens == 87
+
+
+async def test_with_bodies_disabled_nothing_the_api_says_about_a_request_is_stored(
+    settings: Settings, upstream: FakeUpstream
+) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        error = {"type": "invalid_request_error", "message": "messages.0: the text 'my secret plan' ..."}
+        return httpx.Response(400, json={"type": "error", "error": error})
+
+    upstream.handler = handler
+    app = create_app(settings.model_copy(update={"record_bodies": False}), upstream_transport=upstream.transport)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client,
+    ):
+        await client.post("/v1/messages", json=MESSAGES_BODY, headers=CLIENT_HEADERS)
+        [row] = await recorded(app)
+
+    stored = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+    assert "secret" not in str(stored)
+    assert row.error == "upstream error: invalid_request_error"
 
 
 # --- Robustness (review findings) -------------------------------------------------------------

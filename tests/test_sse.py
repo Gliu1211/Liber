@@ -3,6 +3,7 @@
 import itertools
 import json
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -221,14 +222,32 @@ def test_capture_of_a_json_message() -> None:
 
 
 def test_capture_of_a_json_error() -> None:
+    body = '{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
     capture = ReplyCapture("application/json", content_encoding=None)
-    capture.feed(b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}')
+    capture.feed(body.encode())
 
     reply = capture.result()
 
     assert reply.message is None
-    assert reply.problem is not None and "rate_limit_error" in reply.problem
+    # By its type alone: `problem` is logged, and the message can quote the conversation (ADR 0027).
+    assert reply.problem == "upstream error: rate_limit_error"
+    assert reply.body_text == body
     assert reply.usage == Usage()
+
+
+def test_capture_of_an_error_event_mid_stream() -> None:
+    capture = ReplyCapture("text/event-stream", content_encoding=None)
+    capture.feed(STREAM_ERROR_FIXTURE.read_bytes())
+
+    assert capture.result().problem == "stream error event: overloaded_error"  # without its message, as above
+
+
+@pytest.mark.parametrize("error", ['"slow down"', '{"message":"slow down"}', '{"type":["slow down"]}', "null"])
+def test_capture_of_an_error_without_a_type(error: str) -> None:
+    capture = ReplyCapture("application/json", content_encoding=None)
+    capture.feed(f'{{"type":"error","error":{error}}}'.encode())
+
+    assert capture.result().problem == "upstream error: no type given"
 
 
 def test_capture_never_raises_on_garbage() -> None:

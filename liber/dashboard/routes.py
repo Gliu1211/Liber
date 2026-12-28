@@ -318,6 +318,7 @@ async def render_session(
         "rows": views.item_rows(view),
         "topics": views.topic_map(view),
         "ends": views.summary_ends(view),
+        "rejection": commands.describe_rejection(view),
         "estimate": views.estimate_lines(view),
         "versions": views.plan_lines(view),
         "chart": views.usage_chart(requests),

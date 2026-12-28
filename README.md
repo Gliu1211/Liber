@@ -132,6 +132,14 @@ the session's recorded requests, so pinning needs `LIBER_RECORD_BODIES` on (the 
 liber plan undo --session SESSION     # back to the previous version, also at the next new turn
 ```
 
+If the API rejects a new version (a 400, before it has accepted any request sent with it), Liber goes
+back by itself to what was in effect before, and the chat goes on as if that version had never been
+there ([ADR 0027](docs/decisions/0027-go-back-when-the-api-rejects-a-plan.md)). Claude Code and
+Anthropic's SDKs then repeat the request on their own; with another client you may see one error, and
+the next message works. `liber plan show` and the dashboard say what happened, with the API's message
+if Liber records bodies. Liber suggests no plan for that chat until another version takes effect, but
+you can still make one.
+
 Liber also suggests a plan itself ([ADR 0020](docs/decisions/0020-suggested-plans.md)): a summary
 of the oldest part of the conversation that keeps the newest turns as they are (about
 `LIBER_SUGGEST_KEEP_TOKENS`), covers only what the worker has summarized, and saves enough to be
@@ -354,7 +362,8 @@ are recorded in [docs/decisions/](docs/decisions/).
   same upstream).
 - Credential headers are forwarded but never written to the database or logs (tested).
 - Request and response bodies (your conversations, which may include code and secrets) are
-  stored locally in `~/.liber/liber.db` unless `LIBER_RECORD_BODIES=false`. Liber creates
+  stored locally in `~/.liber/liber.db` unless `LIBER_RECORD_BODIES=false`. The same goes for the
+  API's error messages, which can quote them; the log names an error only by its type. Liber creates
   `~/.liber` readable by you only (mode 700).
 - `liber purge` deletes what Liber stored ([ADR 0023](docs/decisions/0023-liber-purge.md)): all
   of it, or one session with `--session ID` (the id from `liber plan show` or the dashboard, or 8+

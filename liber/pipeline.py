@@ -14,7 +14,9 @@ For every POST /v1/messages, `prepare()` decides which bytes go upstream:
        doesn't fit is skipped (edit_skipped says why)
     4. validate the rendered request             (model/validate.py)
     5. keep thinking valid in an edited request  (plan/thinking.py, ADR 0004, 0012)
-    6. choose what to send:
+    6. if the version sent is still on trial, say
+       so: the API's answer decides about it     (plan/trial.py, ADR 0027)
+    7. choose what to send:
          "passthrough"  nothing changed, or the  -> the client's exact bytes
                         edit can't be sent
          "rendered"     something changed        -> the rendered request, and the beta header
@@ -46,6 +48,7 @@ from liber.model.items import Item, Kind, OperationKind, Plan
 from liber.model.validate import Violation, through_last_turn, validate
 from liber.plan import policy, thinking, versions
 from liber.plan.apply import PlanNotApplicable
+from liber.plan.trial import Trial
 from liber.session.chain import identify
 from liber.session.store import Store, StoreBusy
 
@@ -71,6 +74,8 @@ class Prepared:
     plan: Plan | None = None  # that version's plan, for originals()
     edit_skipped: str | None = None  # why a plan wasn't used, or its edit wasn't sent
     betas: tuple[str, ...] = ()  # beta values to merge into the anthropic-beta header (edited requests)
+    # Set if the request goes out as a plan version on trial has it: the answer decides (ADR 0027).
+    trial: Trial | None = None
     context_share: float | None = None  # estimated share of the model's context window (§6)
     parsed: ParsedRequest | None = None  # the client's request as items, for the background worker (§9)
 
@@ -153,7 +158,11 @@ async def prepare(
         turn_end = through_last_turn(messages)
         activation = (turn_end, parsed.chain_hashes[turn_end - 1]) if turn_end else None
         if chosen.takes_effect and identity.session_id and activation and sent_as_rendered:
-            await versions.promote_pending(store, identity.session_id, used.number, activation)
+            await versions.promote_pending(store, identity.session_id, used.number, activation, identity.seen_at)
+            prepared.trial = Trial(identity.session_id, used.number, *activation)
+        elif state.trial_started and used.number == state.applied.number and identity.session_id and sent_as_rendered:
+            # It took effect on an earlier request, but the API hasn't accepted one with it yet.
+            prepared.trial = Trial(identity.session_id, used.number, state.activated_at, state.activated_hash)
         elif needs_activation_point(state, used, messages) and identity.session_id and activation and to_send:
             # A version applied before activation points were recorded (Session 4a): this clean
             # turn left out all earlier thinking, so it can serve as the point from now on.
@@ -169,6 +178,7 @@ async def prepare(
     except Exception as exc:
         # Whatever was decided before the failure: the client's own bytes and headers.
         prepared.outcome, prepared.body, prepared.betas = "fallback", raw_body, ()
+        prepared.trial = None
         prepared.error = describe_failure(exc)
     return finish(prepared, started, raw_body, edited_session)
 

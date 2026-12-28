@@ -143,6 +143,7 @@ class RequestRecord(Base):
     overhead_ms: Mapped[float | None]  # time spent in §3 steps 2-5
     plan_version: Mapped[int | None]  # the session's plan version rendered for this request (None: no plan)
     edit_skipped: Mapped[str | None] = mapped_column(Text)  # why a plan wasn't used or its edit not sent
+    plan_rejected: Mapped[bool | None]  # True: the API rejected it, so Liber took its plan version back (ADR 0027)
     # Estimated share of the model's context window the request fills (§6 threshold break point).
     context_share: Mapped[float | None]
     # What the API changed in the request before the model saw it, e.g. dropped thinking blocks
@@ -255,6 +256,16 @@ class PlanStateRecord(Base):
     # Chain hash of that user message: a later request continues the same history only
     # if its own chain hash at that position is this one (another branch doesn't).
     activated_hash: Mapped[str | None]
+    # The applied version's trial (docs/decisions/0027, plan/trial.py). When it took effect, until the
+    # API accepts it; NULL: accepted, or in effect since before Liber kept track of this.
+    trial_started: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # During a trial, what to go back to if the API rejects the version: the last state it accepted
+    # (applied_version, activated_at and activated_hash as they were).
+    kept_version: Mapped[int | None]
+    kept_activated_at: Mapped[int | None]
+    kept_activated_hash: Mapped[str | None]
+    # The version the API rejected last, until another one takes effect.
+    rejected_version: Mapped[int | None]
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

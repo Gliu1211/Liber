@@ -175,3 +175,15 @@ on every turn. The user can still make a plan by hand. A rejected undo doesn't s
   - no suggestion and no automatic plan after a rejected plan until another version takes effect;
   - what `plan show`, the dashboard and the log say, with and without recorded bodies;
   - in a database from before this, versions already in effect count as accepted.
+
+## Notes from building it (2026-12-28)
+- **Privacy: what this ADR says about today was wrong.** Liber stored the API's whole error, message
+  included, even with `LIBER_RECORD_BODIES=false`, and logged it. The build makes the sentence true:
+  outside the response body, an error is now recorded and logged only by its type. So the message of an
+  error that arrives in the middle of a streamed reply is no longer kept anywhere.
+- **Which replies count (rule 2).** Liber can only tell when a reply was written if the request goes on
+  where the previous one on its branch ended, and starts with the reply to it. The reply then counts if
+  that previous request was sent since the version took effect, and if the version fits the chat it
+  stands in.
+- **A 400 for a version that is no longer in effect** (another one took effect first, or another request
+  was rejected first) also gets `x-should-retry: true`, as rule 4 says.

@@ -466,7 +466,8 @@ async def test_promoting_a_version_that_is_no_longer_pending_does_nothing(store:
         store, session, (summarize_operation(parse(conversation(4)).items, 2, 3, 2, summaries=fixture_summaries(1)),)
     )
 
-    await versions.promote_pending(store, session, 1, (5, "a" * 64))  # version 2 replaced it meanwhile
+    # Version 2 replaced it meanwhile.
+    await versions.promote_pending(store, session, 1, (5, "a" * 64), datetime.now(UTC))
     state = await versions.load_state(store, session)
 
     assert state.applied.number == 0 and state.pending is not None and state.pending.number == 2
