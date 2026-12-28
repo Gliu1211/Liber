@@ -153,9 +153,17 @@ def candidates(state: PlanState, messages: list[Any], chain_hashes: list[str], p
     about, or a plan that fails). Once any version has taken effect in the session, even the
     empty plan leaves out stale thinking: it was produced against Liber's rendering, not the
     client's history (ADR 0012).
+
+    While the applied version is on trial (ADR 0027), a request it doesn't work for goes out the way
+    the kept state has it. Liber may go back to that state, and the reply to this request has to
+    fit then.
     """
     stale = stale_thinking_point(state, messages, chain_hashes)
-    versions = [Candidate(state.applied, False, stale), Candidate(EMPTY, False, stale)]
+    versions = [Candidate(state.applied, False, stale)]
+    if state.kept is not None:
+        versions += candidates(state.kept, messages, chain_hashes, pending_now=False)
+    else:
+        versions.append(Candidate(EMPTY, False, stale))
     if state.pending is not None and pending_now:
         # A clean turn: everything in it was produced before the new version, all of it stale.
         versions.insert(0, Candidate(state.pending, True, len(messages)))

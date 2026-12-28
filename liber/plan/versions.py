@@ -58,6 +58,7 @@ class PlanState:
     activated_at: int | None = None  # messages up to the user turn where `applied` took effect (ADR 0012)
     activated_hash: str | None = None  # chain hash of that user message
     trial_started: datetime | None = None  # when `applied` took effect, until the API accepts it (plan/trial.py)
+    kept: "PlanState | None" = None  # during that trial: the last state the API accepted, to go back to
     rejected: int | None = None  # the version the API rejected last, until another one takes effect
 
     @property
@@ -90,16 +91,19 @@ def read_state(db: Connection, session_id: str) -> PlanState:
     row = state_row(db, session_id)
     if row is None:
         return NO_PLAN
-    pending = read_version(db, session_id, row.pending_version) if row.pending_version is not None else None
-    applied = read_version(db, session_id, row.applied_version)
+    kept = None
+    if row.trial_started is not None:
+        kept_version = read_version(db, session_id, row.kept_version)
+        kept = PlanState(kept_version, None, False, row.kept_activated_at, row.kept_activated_hash)
     return PlanState(
-        applied,
-        pending,
-        row.apply_requested,
-        row.activated_at,
-        row.activated_hash,
-        row.trial_started,
-        row.rejected_version,
+        applied=read_version(db, session_id, row.applied_version),
+        pending=read_version(db, session_id, row.pending_version) if row.pending_version is not None else None,
+        apply_requested=row.apply_requested,
+        activated_at=row.activated_at,
+        activated_hash=row.activated_hash,
+        trial_started=row.trial_started,
+        kept=kept,
+        rejected=row.rejected_version,
     )
 
 
@@ -166,8 +170,11 @@ def request_undo(db: Connection, session_id: str, now: datetime) -> PlanVersion:
     return previous
 
 
-def promote(db: Connection, session_id: str, version: int, activation: tuple[int, str], now: datetime) -> None:
-    """Make the pending `version` the applied one (a no-op if someone else already did).
+def promote(db: Connection, session_id: str, version: int, activation: tuple[int, str], now: datetime) -> bool:
+    """Make the pending `version` the applied one.
+
+    Returns whether it is in effect now: also if another request put it in effect first, but not if
+    another version was made in the few milliseconds since this request was identified.
 
     `activation`: how many messages there are up to the user turn it takes effect on, and that
     message's chain hash. Thinking from before that point was produced against another rendering,
@@ -178,8 +185,11 @@ def promote(db: Connection, session_id: str, version: int, activation: tuple[int
     since that's the last one the API accepted (plan/trial.py).
     """
     row = state_row(db, session_id)
-    if row is None or row.pending_version != version:
-        return
+    if row is None:
+        return False
+    if row.pending_version != version:
+        in_effect: int = row.applied_version
+        return in_effect == version
     kept = {}
     if row.trial_started is None:
         kept = {
@@ -201,6 +211,7 @@ def promote(db: Connection, session_id: str, version: int, activation: tuple[int
         rejected_version=None,
         **kept,
     )
+    return True
 
 
 def record_activation(
@@ -255,13 +266,15 @@ async def undo(store: Store, session_id: str) -> PlanVersion:
 
 async def promote_pending(
     store: Store, session_id: str, version: int, activation: tuple[int, str], seen_at: datetime
-) -> None:
+) -> bool:
     """On the request path: as short a wait for the write lock as identification's (§3 budget).
 
-    `seen_at`: when this request was identified, not a clock reading of its own. Its branch has the
-    same time as its `last_seen_at`, which is how plan/trial.py recognises the reply to it.
+    `seen_at`: when this request was identified, not a clock reading of its own. Its new messages
+    were stored with the same time, which is how plan/trial.py recognises the reply to them.
     """
-    await write_on_request_path(store, lambda db: promote(db.connection(), session_id, version, activation, seen_at))
+    return await write_on_request_path(
+        store, lambda db: promote(db.connection(), session_id, version, activation, seen_at)
+    )
 
 
 async def backfill_activation(store: Store, session_id: str, version: int, activation: tuple[int, str]) -> None:

@@ -244,7 +244,7 @@ class Identity:
     branch_id: str | None
     known_messages: int  # length of the longest stored prefix
     new_messages: int  # messages after it, registered by this request
-    seen_at: datetime  # when it was identified; stored as its branch's last_seen_at
+    seen_at: datetime  # when it was identified; stored with its new messages and its branch
     new_session: bool = False
     new_branch: bool = False
     parent_branch_id: str | None = None  # the branch's parent (None for a session's first branch)
@@ -336,12 +336,12 @@ def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime) ->
 
     plan = NO_PLAN if new_session else read_state_or_no_plan(db, session_id)
     reply_next = known < len(hashes) and parsed.messages[known].role is Role.ASSISTANT
-    if plan.trial_started is not None and reply_next and deepest is not None and not new_branch:
-        # A plan version is on trial, and this request goes on where its branch's previous one ended,
-        # with the reply to it: that can show that the API accepted the version (plan/trial.py). In
-        # this transaction, so it can't be lost by itself, and before another version takes effect.
+    if plan.trial_started is not None and reply_next and deepest is not None:
+        # A plan version is on trial, and the first new message is the reply to the last known one:
+        # that can show that the API accepted the version (plan/trial.py). In this transaction, so it
+        # can't be lost by itself, and before another version takes effect.
         item_ids = {item.id for item in parsed.items}
-        plan = trial.end_if_replied(db, session_id, plan, item_ids, deepest.last_seen_at, now)
+        plan = trial.end_if_replied(db, session_id, plan, item_ids, deepest.created_at, now)
 
     return Identity(
         session_id=session_id,

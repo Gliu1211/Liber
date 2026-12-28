@@ -151,14 +151,20 @@ async def prepare(
 
         # A pending version takes effect once a request goes out as it renders it (an undo back to
         # the empty plan included); not when its edit couldn't be sent. Written before the body is
-        # chosen: if the write fails, the except below still sends the client's bytes.
+        # chosen: if the write fails, or the version is no longer the pending one, the except below
+        # still sends the client's bytes. A reply written with a version that isn't in effect
+        # wouldn't fit the next request.
         sent_as_rendered = rendered == reference or to_send is not None
         # Where the version takes effect: the user's message, not a system message after it (the
         # tokens left, say). If the client ever drops or rewrites that one, the point still matches.
         turn_end = through_last_turn(messages)
         activation = (turn_end, parsed.chain_hashes[turn_end - 1]) if turn_end else None
         if chosen.takes_effect and identity.session_id and activation and sent_as_rendered:
-            await versions.promote_pending(store, identity.session_id, used.number, activation, identity.seen_at)
+            in_effect = await versions.promote_pending(
+                store, identity.session_id, used.number, activation, identity.seen_at
+            )
+            if not in_effect:
+                raise PlanNotApplicable(f"plan version {used.number} was replaced before it took effect")
             prepared.trial = Trial(identity.session_id, used.number, *activation)
         elif state.trial_started and used.number == state.applied.number and identity.session_id and sent_as_rendered:
             # It took effect on an earlier request, but the API hasn't accepted one with it yet.

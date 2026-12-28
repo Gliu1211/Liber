@@ -15,7 +15,9 @@ did accept:
                  goes on as if the version had never been there
 
 The proxy does this before it passes the answer on (app.settle_trial), since a client can try again
-within a few hundredths of a second. Any other status says nothing about the version.
+within a few hundredths of a second. Any other status says nothing about the version. Meanwhile a
+request the version doesn't fit goes out as the kept state has it (policy.candidates), so going back
+never changes what a reply was written after.
 
 Requests can overlap: two may use the version at once, and another version may take effect before
 either is answered. So each request carries its own `Trial`, and an answer is always weighed against
@@ -35,7 +37,7 @@ from liber.session.store import Store
 log = structlog.get_logger(__name__)
 
 # The `plans` columns of a trial, once it's over.
-OVER = {"trial_started": None, "kept_version": None, "kept_activated_at": None, "kept_activated_hash": None}
+TRIAL_OVER = {"trial_started": None, "kept_version": None, "kept_activated_at": None, "kept_activated_hash": None}
 
 
 @dataclass(frozen=True)
@@ -60,9 +62,7 @@ def accept(db: Connection, trial: Trial, now: datetime) -> None:
     row = state_row(db, trial.session_id)
     if row is None:
         return
-    if row.applied_version == trial.version:
-        update_state(db, trial.session_id, now, **OVER)
-    elif row.rejected_version == trial.version:
+    if row.rejected_version == trial.version:
         # The API rejected it for another request sent at the same time, so Liber went back. But a
         # reply written with it exists now, and what follows that reply has to be sent the same way.
         update_state(
@@ -73,11 +73,14 @@ def accept(db: Connection, trial: Trial, now: datetime) -> None:
             activated_at=trial.activated_at,
             activated_hash=trial.activated_hash,
             rejected_version=None,
-            **OVER,
+            **TRIAL_OVER,
         )
-    elif row.trial_started is not None:
+    elif row.applied_version == trial.version:
+        update_state(db, trial.session_id, now, **TRIAL_OVER)
+    elif row.trial_started is not None and (row.kept_activated_at or 0) < (trial.activated_at or 0):
         # Another version took effect before this answer came. If the API rejects that one, this is
-        # the state to go back to.
+        # the state to go back to. Unless the kept one took effect at a later message: then the API
+        # has accepted that one since.
         update_state(
             db,
             trial.session_id,
@@ -88,20 +91,20 @@ def accept(db: Connection, trial: Trial, now: datetime) -> None:
         )
 
 
-def go_back(db: Connection, trial: Trial, now: datetime) -> int | None:
-    """The API rejected a request that used the version: put the kept state back.
+def go_back(db: Connection, trial: Trial, now: datetime) -> tuple[int, bool]:
+    """The API rejected a request that used the version: put the kept state back, if it's still on trial.
 
-    Returns the version in effect now, or None if the rejected one stays, because the API accepted it
-    for another request meanwhile and a reply written with it may be in the chat.
+    Returns the version in effect now, and whether this rejection changed that.
     """
     row = state_row(db, trial.session_id)
     if row is None:
-        return None
+        return 0, False  # the session was purged meanwhile
     in_effect: int = row.applied_version
-    if in_effect != trial.version:
-        return in_effect  # another request was rejected first, or another version took effect
-    if row.trial_started is None:
-        return None
+    if in_effect != trial.version or row.trial_started is None:
+        # It's out of effect already: another request was rejected first, or another version took
+        # effect. Or the API accepted it for another request, so a reply written with it may be in
+        # the chat, and it stays.
+        return in_effect, False
     kept: int = row.kept_version
     update_state(
         db,
@@ -114,9 +117,11 @@ def go_back(db: Connection, trial: Trial, now: datetime) -> int | None:
         pending_version=None,
         apply_requested=False,
         rejected_version=trial.version,
-        **OVER,
+        **TRIAL_OVER,
     )
-    return kept
+    # The same version, if the user undid one that got no answer: then only the reasoning that the
+    # undo left out comes back.
+    return kept, kept != trial.version
 
 
 def end_if_replied(
@@ -124,10 +129,11 @@ def end_if_replied(
 ) -> PlanState:
     """End the trial if this request holds a reply written since the version took effect.
 
-    Called while a request is identified (session/chain.py), if it goes on where the previous one on
-    its branch ended, with the reply to that one. `asked_at` is when that previous one was sent:
-    before the version took effect, its reply says nothing about the version. Neither does a reply in
-    messages the version doesn't fit (`item_ids`), since Liber sent those without it.
+    Called while a request is identified (session/chain.py), if its first new message is a reply.
+    `asked_at` is when Liber first saw the message it answers. If that was before the version took
+    effect, the reply can be older than the version, even if the client asked again since, so it
+    doesn't count. Nor does a reply in messages the version doesn't fit (`item_ids`): Liber sent
+    those without it.
 
     Never raises: a problem here must not stop the request from being identified.
     """
@@ -138,8 +144,8 @@ def end_if_replied(
         named = {item_id for operation in state.applied.plan.operations for item_id in operation.item_ids}
         if not named <= item_ids:
             return state
-        update_state(db, session_id, now, **OVER)
-        return replace(state, trial_started=None)
+        update_state(db, session_id, now, **TRIAL_OVER)
+        return replace(state, trial_started=None, kept=None)
     except Exception as exc:
         log.warning("trial_check_failed", session_id=session_id, error=type(exc).__name__)
         return state
@@ -159,6 +165,6 @@ async def note_accepted_late(store: Store, trial: Trial) -> None:
     await store.run(lambda db: accept(db.connection(), trial, now), immediate=True)
 
 
-async def note_rejected(store: Store, trial: Trial) -> int | None:
+async def note_rejected(store: Store, trial: Trial) -> tuple[int, bool]:
     now = datetime.now(UTC)
     return await write_on_request_path(store, lambda db: go_back(db.connection(), trial, now))

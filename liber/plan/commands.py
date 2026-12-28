@@ -163,15 +163,13 @@ def describe_rejection(view: SessionView) -> list[str]:
     """That the API rejected a plan version and where the chat is now, for `show` and the dashboard,
     until another version takes effect (docs/decisions/0027). Nothing if it didn't."""
     state = view.state
-    if state.rejected is None:
-        return []
+    if state.rejected is None or state.rejected == state.applied.number:
+        return []  # the same version: an undo that stands (trial.go_back)
     rejected, now = version_name(state.rejected), version_name(state.applied.number)
     if state.plan_rejected:
         line = f"The API rejected plan {rejected}, so this chat went back to {now}."
-    elif state.rejected < state.applied.number:
+    else:
         line = f"The API rejected the undo to {rejected}, so this chat is still on {now}."
-    else:  # undone before the API had accepted the version after it: both are gone now
-        line = f"The API rejected the undo to {rejected}, so this chat is on {now} as it was before."
     return [line, f"The API's message: {view.api_said}"] if view.api_said else [line]
 
 

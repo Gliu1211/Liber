@@ -534,6 +534,7 @@ class KnownNode:
     depth: int
     session_id: str
     branch_id: str
+    created_at: datetime  # when Liber first saw the message
     head_hash: str  # the branch's newest message
     parent_branch_id: str | None
     fork_depth: int
@@ -553,6 +554,7 @@ def deepest_known_node(db: Connection, hashes: list[str]) -> KnownNode | None:
             ChainNode.depth,
             ChainNode.session_id,
             ChainNode.branch_id,
+            ChainNode.created_at,
             BranchRecord.head_hash,
             BranchRecord.parent_branch_id,
             BranchRecord.fork_depth,

@@ -185,9 +185,9 @@ async def proxy_other(request: Request) -> Response:
 async def settle_trial(app: FastAPI, trial: Trial | None, record: RequestRecord) -> tuple[bool, Trial | None]:
     """Act on the status of an answer to a request that used a plan version on trial (plan/trial.py).
 
-    Returns whether to tell the client to try again (the rejected version is out of effect, so the
-    same request now goes out without it), and the trial if the API accepted the version but that
-    couldn't be written down. Never raises: the client gets its answer either way (hard rule 1).
+    Returns whether to tell the client to try again: only if the rejected version is out of effect,
+    so that the same request now goes out without it. And the trial, if the API accepted the version
+    but that couldn't be written down. Never raises: the client gets its answer either way (hard rule 1).
     """
     if trial is None or record.status_code is None:
         return False, None
@@ -200,15 +200,15 @@ async def settle_trial(app: FastAPI, trial: Trial | None, record: RequestRecord)
             return False, trial
     elif record.status_code == 400:  # any other status says nothing about the version
         try:
-            now_on = await trials.note_rejected(app.state.store, trial)
+            now_on, went_back = await trials.note_rejected(app.state.store, trial)
         except Exception as exc:  # it stays on trial: the chat's next 400 tries again
             log.warning("going_back_failed", **about, error=type(exc).__name__)
             return False, None
-        if now_on is not None:
+        if went_back:
             record.plan_rejected = True
             # Without the API's message: it can quote the conversation, which is never logged.
             log.warning("plan_rejected", **about, now_on=now_on, request_id=record.upstream_request_id)
-            return True, None
+        return now_on != trial.version, None
     return False, None
 
 

@@ -459,7 +459,7 @@ def test_a_message_with_only_stale_thinking_makes_the_plan_not_fit() -> None:
         render(parsed, Plan(operations=(offload,)), stale_thinking_before=5)
 
 
-async def test_promoting_a_version_that_is_no_longer_pending_does_nothing(store: Store) -> None:
+async def test_promoting_a_version_that_is_no_longer_pending_does_nothing_and_says_so(store: Store) -> None:
     recent = RecentRequests()
     session = await with_summary_requested(store, recent, conversation(2))
     await versions.create(
@@ -467,9 +467,10 @@ async def test_promoting_a_version_that_is_no_longer_pending_does_nothing(store:
     )
 
     # Version 2 replaced it meanwhile.
-    await versions.promote_pending(store, session, 1, (5, "a" * 64), datetime.now(UTC))
+    in_effect = await versions.promote_pending(store, session, 1, (5, "a" * 64), datetime.now(UTC))
     state = await versions.load_state(store, session)
 
+    assert in_effect is False
     assert state.applied.number == 0 and state.pending is not None and state.pending.number == 2
 
 

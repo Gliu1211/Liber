@@ -181,9 +181,21 @@ on every turn. The user can still make a plan by hand. A rejected undo doesn't s
   included, even with `LIBER_RECORD_BODIES=false`, and logged it. The build makes the sentence true:
   outside the response body, an error is now recorded and logged only by its type. So the message of an
   error that arrives in the middle of a streamed reply is no longer kept anywhere.
-- **Which replies count (rule 2).** Liber can only tell when a reply was written if the request goes on
-  where the previous one on its branch ended, and starts with the reply to it. The reply then counts if
-  that previous request was sent since the version took effect, and if the version fits the chat it
-  stands in.
+- **Which replies count (rule 2).** Liber knows when it first saw a message, but not when a reply was
+  written. So a reply counts if the message it answers came in since the version took effect, and if
+  the version fits the chat it stands in. After a message that was sent before and then again, it
+  doesn't count: the client may have kept the older reply. The gap left by a fallback (Consequences)
+  is also there for a request that went out unedited because the client asked for that.
+- **Another branch during a trial.** The user goes back in the chat, past the messages the version is
+  about, and goes on from there. Such a request now goes out the way the kept state has it. With
+  Liber's usual rule it would lose its earlier reasoning, and once Liber went back, its reply would no
+  longer fit.
+- **Undoing a version that got no answer** leads to the version that was kept. If the API rejects that
+  request too, the reasoning the undo left out comes back, but the version in effect is the same. So
+  the answer doesn't say "try again" (rule 4), and no rejection is shown.
 - **A 400 for a version that is no longer in effect** (another one took effect first, or another request
-  was rejected first) also gets `x-should-retry: true`, as rule 4 says.
+  was rejected first) also gets `x-should-retry: true`, as rule 4 says. It takes nothing back, so it
+  isn't logged or shown as a rejection.
+- **A plan made while a request is being prepared** (a few milliseconds) replaces the version that
+  request was about to use. The request then went out with a version that never took effect, so its
+  reply didn't fit the next one. That is older than this ADR. Now the client's own request goes out.
