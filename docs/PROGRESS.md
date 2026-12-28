@@ -1002,8 +1002,9 @@ Template:
 - Not checked: the real API and its error texts, and other clients.
 - Idea for later, not started: undoing a version that got no answer could cost nothing. No reply was written with it, so Liber could put the kept state back, reasoning included. Now it costs what any undo costs (ADR 0012).
 
-## 2026-12-28 — Plan for measuring cost with prompt caching (ADR 0030, Proposed)
+## 2026-12-28 — Plan for measuring cost with prompt caching (ADR 0030)
 - Done, as the owner asked: [ADR 0030](decisions/0030-measure-cost-with-prompt-caching.md). Only the plan: no code, no paid runs.
+- **Owner decision (2026-12-28): ADR 0030 accepted** as written.
   - Three steps: a calculator that follows the API's caching rules (offline); a check of it on the real API, run by the owner (about 40 requests, $2 to $2.50); then the owner's real chats, on their computer, numbers only.
 - Found while planning (details in the ADR):
   - The same kind of plan can save or cost money. In scripted chats, Liber made the input 22% cheaper or 15% more expensive, depending on the chat and on how long the cache lives.
@@ -1018,4 +1019,4 @@ Template:
   - The estimate says "per turn" but means "per request". Say so, or multiply by the chat's requests per turn.
   - Count left-out reasoning as a saving. The API reports its exact size with each reply (`usage.output_tokens_details.thinking_tokens`).
   - ADR 0009 decided against a cache marker after the frozen blocks, because the client's own markers cover caching. By the docs, they don't when a second plan is applied, and the estimate assumes they do. The amounts are small (about 1,700 tokens in the scripted chat), so this can wait for step 2.
-- Next step: the owner decides on ADR 0030. The cache lifetime is best fixed before step 1, which would otherwise measure a rule that is about to change.
+- Next step: step 1 of ADR 0030, as its own PR (not started). The cache lifetime (first follow-up above) is best fixed before it; otherwise step 1 measures a rule that is about to change. That fix is still the owner's to decide.

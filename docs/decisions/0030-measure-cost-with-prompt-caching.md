@@ -1,6 +1,6 @@
 # 0030 — Measure what Liber costs with prompt caching
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-28)
 - Date: 2026-12-28
 
 ## Context
