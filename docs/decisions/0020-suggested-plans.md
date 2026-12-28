@@ -1,6 +1,7 @@
 # 0020 — Suggested plans: Liber proposes a summary, the user accepts it
 
-- Status: Accepted (owner, 2026-12-01); the owner's answers to its open questions are marked in the Decision
+- Status: Accepted (owner, 2026-12-01); the owner's answers to its open questions are marked in the Decision;
+  amended by [ADR 0031](0031-use-the-cache-lifetime-the-client-asks-for.md) (how long a break has to be before a waiting plan applies)
 - Date: 2026-12-01
 - Builds on: §6 (the threshold break point's "propose a plan"), [ADR 0014](0014-dashboard.md) (the
   dashboard), [ADR 0019](0019-context-meter.md) (the context meter)

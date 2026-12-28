@@ -1,6 +1,6 @@
 # 0031 — Use the cache lifetime that the client asks for
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-28)
 - Date: 2026-12-28
 - Amends: §6's idle break point, [ADR 0012](0012-strip-stale-thinking.md) (its "Branches and idle time")
   and [ADR 0020](0020-suggested-plans.md) (when a waiting plan applies on its own)

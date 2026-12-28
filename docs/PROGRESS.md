@@ -1039,10 +1039,11 @@ Template:
 - Next step: step 1 of ADR 0030, as its own PR (not started). The cache lifetime (first follow-up above) is best fixed before it; otherwise step 1 measures a rule that is about to change. That fix is still the owner's to decide.
 
 ## 2026-12-28 — Liber uses the cache lifetime that the client asks for (ADR 0031)
-- Done, as the owner asked: [ADR 0031](decisions/0031-use-the-cache-lifetime-the-client-asks-for.md), **Proposed**. Liber always assumed that a chat stays in the prompt cache for five minutes. Now it reads from each request whether the client asks for five minutes or one hour.
+- Done, as the owner asked: [ADR 0031](decisions/0031-use-the-cache-lifetime-the-client-asks-for.md). Liber always assumed that a chat stays in the prompt cache for five minutes. Now it reads from each request whether the client asks for five minutes or one hour.
   - A waiting plan applies on its own only after a break longer than that: over an hour with a Claude subscription in Claude Code, over five minutes with an API key.
   - The price of applying a plan is for the cache the chat uses. `liber plan show`, `liber plan suggest` and the dashboard name the cache and the break.
   - A consult is priced by what the API says it wrote for how long.
+- **Owner decision (2026-12-28): ADR 0031 accepted** as written.
 - **Fixed with it: a break is counted from the chat's latest request on any branch.** Liber looked only at the branch that the new message continues. Claude Code's side requests (a recap, `/btw`, `/compact`) each end a branch of their own, so after two of them a plan could apply minutes after the chat was last used, with an API key too.
 - **`LIBER_IDLE_APPLY_SECONDS` is now unset by default.** If you set it to 3600, as the entry above advised, you can remove it. Set, it still decides, for every chat.
 - Where: `model/cache_lifetime.py` (new) reads the lifetime and follows the API's cache from one request to the next; `session/chain.py` and `session/store.py` keep it with each branch (one new nullable column, `branches.cache_seconds`) and find the chat's latest request (`last_use`); `plan/policy.py` has the break and its wording; `plan/cost.py` and `config.py` the price.
@@ -1066,4 +1067,4 @@ Template:
 - **Proposed follow-ups (owner to decide):**
   - A consult copies the chat's cache markers. In a one-hour chat, the worker's key then pays 2 times the input price to write the whole chat, not 1.25 times. Consults could ask for five minutes instead.
   - The suggestion could say when Claude Code will compact the chat first (last point above).
-- Next step: the owner decides on ADR 0031. After that, step 1 of ADR 0030 (the calculator), if the owner wants it.
+- Next step: step 1 of ADR 0030 (the calculator), as its own PR (not started). The rule it was waiting for is fixed now. It's the owner's to start.
