@@ -39,6 +39,7 @@ from sqlalchemy.orm import Session
 from liber.model.items import Role
 from liber.model.setup import setup_by_item
 from liber.plan import trial
+from liber.plan.policy import at_clean_turn_boundary
 from liber.plan.versions import NO_PLAN, PlanState, read_state_or_no_plan
 from liber.session.store import (
     SQLITE_BUSY_TIMEOUT_MS,
@@ -336,10 +337,16 @@ def find_and_register(db: Connection, parsed: "ParsedRequest", now: datetime) ->
 
     plan = NO_PLAN if new_session else read_state_or_no_plan(db, session_id)
     reply_next = known < len(hashes) and parsed.messages[known].role is Role.ASSISTANT
-    if plan.trial_started is not None and reply_next and deepest is not None:
-        # A plan version is on trial, and the first new message is the reply to the last known one:
-        # that can show that the API accepted the version (plan/trial.py). In this transaction, so it
-        # can't be lost by itself, and before another version takes effect.
+    if (
+        plan.trial_started is not None
+        and deepest is not None
+        and reply_next
+        and at_clean_turn_boundary(parsed.original["messages"][:known])
+    ):
+        # A plan version is on trial, and the first new message is the reply to the last known turn:
+        # that can show that the API accepted the version (plan/trial.py). Not a reply to tool
+        # results: that loop goes on the way it began, maybe without the version. In this
+        # transaction, so it can't be lost by itself, and before another version takes effect.
         item_ids = {item.id for item in parsed.items}
         plan = trial.end_if_replied(db, session_id, plan, item_ids, deepest.created_at, now)
 

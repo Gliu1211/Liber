@@ -54,6 +54,15 @@ class Trial:
     activated_hash: str | None
 
 
+@dataclass(frozen=True)
+class Rejection:
+    """What a 400 to a request that used a version on trial means for the chat."""
+
+    in_effect: int  # the version in effect now
+    went_back: bool  # did this rejection change that?
+    try_again: bool  # would the same request now go out without the rejected version?
+
+
 # --- Inside a transaction -----------------------------------------------------------------------
 
 
@@ -91,20 +100,17 @@ def accept(db: Connection, trial: Trial, now: datetime) -> None:
         )
 
 
-def go_back(db: Connection, trial: Trial, now: datetime) -> tuple[int, bool]:
-    """The API rejected a request that used the version: put the kept state back, if it's still on trial.
-
-    Returns the version in effect now, and whether this rejection changed that.
-    """
+def go_back(db: Connection, trial: Trial, now: datetime) -> Rejection:
+    """The API rejected a request that used the version: put the kept state back, if it's still on trial."""
     row = state_row(db, trial.session_id)
     if row is None:
-        return 0, False  # the session was purged meanwhile
-    in_effect: int = row.applied_version
-    if in_effect != trial.version or row.trial_started is None:
+        return Rejection(in_effect=0, went_back=False, try_again=False)  # the session was purged meanwhile
+    if row.applied_version != trial.version or row.trial_started is None:
         # It's out of effect already: another request was rejected first, or another version took
         # effect. Or the API accepted it for another request, so a reply written with it may be in
-        # the chat, and it stays.
-        return in_effect, False
+        # the chat, and it stays. If it's the kept one, requests that the new one doesn't fit still use it.
+        used = trial.version in (row.applied_version, row.kept_version)
+        return Rejection(row.applied_version, went_back=False, try_again=not used)
     kept: int = row.kept_version
     update_state(
         db,
@@ -121,7 +127,8 @@ def go_back(db: Connection, trial: Trial, now: datetime) -> tuple[int, bool]:
     )
     # The same version, if the user undid one that got no answer: then only the reasoning that the
     # undo left out comes back.
-    return kept, kept != trial.version
+    changed = kept != trial.version
+    return Rejection(kept, went_back=changed, try_again=changed)
 
 
 def end_if_replied(
@@ -129,10 +136,10 @@ def end_if_replied(
 ) -> PlanState:
     """End the trial if this request holds a reply written since the version took effect.
 
-    Called while a request is identified (session/chain.py), if its first new message is a reply.
-    `asked_at` is when Liber first saw the message it answers. If that was before the version took
-    effect, the reply can be older than the version, even if the client asked again since, so it
-    doesn't count. Nor does a reply in messages the version doesn't fit (`item_ids`): Liber sent
+    Called while a request is identified (session/chain.py), if its first new message is the reply
+    to a user's turn. `asked_at` is when Liber first saw that turn. If that was before the version
+    took effect, the reply can be older than the version, even if the client asked again since, so
+    it doesn't count. Nor does a reply in messages the version doesn't fit (`item_ids`): Liber sent
     those without it.
 
     Never raises: a problem here must not stop the request from being identified.
@@ -165,6 +172,6 @@ async def note_accepted_late(store: Store, trial: Trial) -> None:
     await store.run(lambda db: accept(db.connection(), trial, now), immediate=True)
 
 
-async def note_rejected(store: Store, trial: Trial) -> tuple[int, bool]:
+async def note_rejected(store: Store, trial: Trial) -> Rejection:
     now = datetime.now(UTC)
     return await write_on_request_path(store, lambda db: go_back(db.connection(), trial, now))

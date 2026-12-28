@@ -149,9 +149,9 @@ Every content unit becomes an `Item`:
 - A plan is an ordered, versioned list of operations per session. Versions are immutable; undo = revert to a previous version.
 - **Pending plan** (edited in the dashboard) vs **applied plan** (used by the proxy). Pending becomes applied only at a break point (§6).
 - **On trial** ([ADR 0027](docs/decisions/0027-go-back-when-the-api-rejects-a-plan.md)): a version is on trial from when it takes effect until the API accepts it. Meanwhile Liber keeps the last state the API accepted: which version was in effect, and since which message. An undo is on trial too.
-  - **Accepted:** the API answers a request that used the version with a 2xx. If noting that failed, a reply in the chat shows it too, if it answers a message Liber first saw since the version took effect. From then on, a 400 changes nothing.
+  - **Accepted:** the API answers a request that used the version with a 2xx. If noting that failed, a reply in the chat shows it too, if the version fits that chat and the reply answers a user message Liber first saw since the version took effect. From then on, a 400 changes nothing.
   - **Rejected:** the API answers a request that used it with a 400. Liber puts the kept state back, so the chat goes on as if the version had never been there, and drops a version still pending.
-  - Any other answer says nothing about the version, nor does the answer to a fallback.
+  - Any other answer says nothing about the version. Nor does the answer to a fallback, or to a request in a tool loop: a loop goes on the way it began (§6).
   - A request the version doesn't fit (the user went back in the chat, say) goes out as the kept state has it. So going back never changes what a reply was written after.
 
 ### Format adapters
@@ -185,6 +185,8 @@ Edits move from pending to applied only at a **break point**, and only when the 
 3. **Idle:** the session has been idle longer than the provider's cache lifetime (configurable, default 5 minutes) — the cache is already gone, so applying edits costs nothing extra. Pending edits are applied on the next request.
 
 Only one other thing changes the version in effect: the API rejecting it while it is on trial (§4).
+
+**A tool loop goes on the way it began.** When the version in effect changes on one branch of a chat, a loop already running on another branch keeps the version its turn began with, because its reasoning was written after that. Liber remembers this in memory only (`RecentTurns` in `plan/policy.py`).
 
 Early edits (anything before the frozen/live boundary) trigger a **major compaction** and the dashboard shows, before applying:
 - tokens that will be reprocessed, estimated one-time cost, estimated per-turn savings, and the payback period in turns.

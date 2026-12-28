@@ -5,6 +5,7 @@ that ends at a clean turn boundary: its latest message (system messages aside) i
 with no tool results, so no tool loop is in flight and no mid-task reasoning is lost. Once
 applied, a version is used on every request, including those in the middle of a tool loop (the
 plan never touches the current turn), so the rendered history doesn't flip between versions.
+A loop running on another branch of the chat at that moment goes on without it (`RecentTurns`).
 
 The break points (§6):
     1. the user asks for it: `liber plan apply`, or undo
@@ -20,7 +21,7 @@ the frozen/live boundary (minor); anything else (an undo, a rebuilt or removed s
 history before it and reprocesses everything after the system prompt (major).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from liber.config import Settings
@@ -81,6 +82,33 @@ class Candidate:
     version: PlanVersion
     takes_effect: bool  # the pending version, taking effect on this request
     stale_thinking_before: int  # thinking before this message index is left out (ADR 0012)
+
+
+class RecentTurns:
+    """How the latest turns were sent, so that a tool loop goes on the way it began (§5, §6).
+
+    Another branch of the chat can change what is in effect while a loop runs: a version takes
+    effect there, or the API accepts or rejects one (docs/decisions/0027). The loop's reasoning was
+    written after the history as the turn's first request had it, so the rest of the loop has to
+    have it the same way.
+
+    One per process (the app keeps it in app.state), in memory only. For a loop that isn't in here
+    (Liber was restarted, or `size` other turns were sent since its last request) `candidates`
+    decides as usual, with the same result unless another branch changed something.
+    """
+
+    def __init__(self, size: int = 100) -> None:
+        self.size = size
+        self.sent_as: dict[str, Candidate] = {}  # by the chain hash of the turn's first message; latest last
+
+    def find(self, turn: str) -> Candidate | None:
+        return self.sent_as.get(turn)
+
+    def remember(self, turn: str, chosen: Candidate) -> None:
+        self.sent_as.pop(turn, None)  # so that it goes to the end
+        self.sent_as[turn] = replace(chosen, takes_effect=False)
+        if len(self.sent_as) > self.size:
+            del self.sent_as[next(iter(self.sent_as))]
 
 
 def at_clean_turn_boundary(messages: list[Any]) -> bool:
@@ -145,10 +173,17 @@ def stale_thinking_point(state: PlanState, messages: list[Any], chain_hashes: li
     return len(messages) if loop_start is None else loop_start
 
 
-def candidates(state: PlanState, messages: list[Any], chain_hashes: list[str], pending_now: bool) -> list[Candidate]:
+def candidates(
+    state: PlanState,
+    messages: list[Any],
+    chain_hashes: list[str],
+    pending_now: bool,
+    began_as: Candidate | None = None,
+) -> list[Candidate]:
     """The versions to render this request with, best first; the empty plan is always last.
 
-    The pending version first, if it takes effect now; then the applied one; then the empty plan,
+    In a tool loop, how the loop began (`began_as`, from RecentTurns). Otherwise the pending version
+    first, if it takes effect now; then the applied one; then the empty plan,
     for a request the others don't work for (another branch, earlier history than the plan is
     about, or a plan that fails). Once any version has taken effect in the session, even the
     empty plan leaves out stale thinking: it was produced against Liber's rendering, not the
@@ -167,6 +202,8 @@ def candidates(state: PlanState, messages: list[Any], chain_hashes: list[str], p
     if state.pending is not None and pending_now:
         # A clean turn: everything in it was produced before the new version, all of it stale.
         versions.insert(0, Candidate(state.pending, True, len(messages)))
+    if began_as is not None:
+        versions.insert(0, began_as)
     unique: list[Candidate] = []
     for candidate in versions:
         if candidate.version.number not in [chosen.version.number for chosen in unique]:

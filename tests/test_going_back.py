@@ -26,7 +26,7 @@ from liber.app import create_app, wait_for_pending_writes
 from liber.config import Settings
 from liber.model.anthropic import parse
 from liber.plan import commands, suggest, trial, versions
-from liber.plan.policy import PlanPolicy
+from liber.plan.policy import Candidate, PlanPolicy, RecentTurns
 from liber.plan.versions import PlanError
 from liber.session.store import Store
 from liber.worker.run import Worker
@@ -66,6 +66,9 @@ def bad_image(body: dict[str, Any]) -> bool:
 
 
 ACCEPT = reject(lambda body: False)
+
+AN_ANSWER: dict[str, Any] = {"type": "text", "text": "Answer." + LONG}
+A_TOOL_CALL: dict[str, Any] = {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {}}
 
 
 def seal(messages: Messages) -> str:
@@ -110,7 +113,7 @@ class Chat:
         self.messages: Messages = []
         self.settings: dict[str, Any] = {}  # request fields besides the messages
         self.rule = ACCEPT
-        self.reply: dict[str, Any] = {"type": "text", "text": "Answer." + LONG}  # what follows the reasoning
+        self.reply = AN_ANSWER  # what follows the reasoning
         self.asked: list[bytes] = []  # each request as the client sent it
         self.sent: list[Sent] = []
 
@@ -188,6 +191,11 @@ def user(text: str) -> dict[str, Any]:
     return {"role": "user", "content": text}
 
 
+def result(content: str) -> dict[str, Any]:
+    """What A_TOOL_CALL's tool gave back."""
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": content}]}
+
+
 def reply_in(answer: httpx.Response) -> dict[str, Any]:
     """The API's answer as a message of the chat."""
     return {"role": "assistant", "content": answer.json()["content"]}
@@ -227,6 +235,11 @@ async def chat(tmp_path: Path) -> AsyncIterator[Chat]:
 
 def as_the_client_wrote_it(chat: Chat) -> bool:
     return chat.sent[-1].raw == chat.asked[-1]
+
+
+def nothing_misplaced(chat: Chat) -> bool:
+    """Would the API take the last request with all its reasoning, even without the opt-in?"""
+    return not misplaced_reasoning({**chat.sent[-1].body, "thinking": {}})
 
 
 # --- Rejected: the chat goes on as if the version had never been there ----------------------------
@@ -428,6 +441,120 @@ async def test_a_branch_the_version_doesnt_fit_goes_on_as_if_it_werent_there(
     assert answer.status_code == 200 and summaries(sent) == wanted
     assert reasoning(sent["messages"]) == (2 if with_an_accepted_plan else 4)  # with a plan: since that took effect
     assert not misplaced_reasoning({**sent, "thinking": {}})  # nothing the API would drop
+
+
+# --- A tool loop goes on the way it began, whatever happens on another branch -----------------------
+
+
+async def a_loop_begins(chat: Chat, question: str) -> Messages:
+    """The model calls a tool. Returns that branch of the chat; `chat.messages` stays where it was."""
+    before, chat.reply = chat.messages, A_TOOL_CALL
+    await chat.say(question)
+    loop, chat.messages, chat.reply = chat.messages, before, AN_ANSWER
+    return loop
+
+
+@pytest.mark.parametrize("status", [200, 400])
+async def test_a_loop_the_version_on_trial_doesnt_fit_goes_on_when_the_trial_is_over(chat: Chat, status: int) -> None:
+    await chat.plan(through=3)
+    chat.rule = reject(compacted, 529)
+    await chat.say("question 4")
+    first_branch, chat.messages = chat.messages, chat.messages[:2]
+    loop = await a_loop_begins(chat, "another question 2")
+
+    chat.messages, chat.rule = first_branch, reject(compacted, status)
+    await chat.say("question 4")
+    over = await chat.in_effect()
+    answer = await chat.ask([*loop, result("found")])
+
+    assert over == ((1, False) if status == 200 else (0, False))
+    assert answer.status_code == 200 and as_the_client_wrote_it(chat) and nothing_misplaced(chat)
+
+
+@pytest.mark.parametrize("status", [200, 400, 529])
+async def test_a_version_never_starts_in_the_middle_of_another_branchs_loop(chat: Chat, status: int) -> None:
+    loop = await a_loop_begins(chat, "another question 4")
+    await chat.plan(through=3)
+    chat.rule = reject(compacted, status)
+    await chat.say("question 4")
+    chat.rule = ACCEPT
+
+    answer = await chat.ask([*loop, result("found")])
+    in_the_loop = (answer.status_code, as_the_client_wrote_it(chat), nothing_misplaced(chat))
+    chat.messages = [*loop, result("found"), reply_in(answer)]
+    answer = await chat.say("another question 5")
+
+    assert in_the_loop == (200, True, True)
+    # The loop is over: from here on, this branch uses the version too, if it is in effect.
+    assert answer.status_code == 200 and nothing_misplaced(chat)
+    assert compacted(chat.sent[-1].body) == (status != 400)
+
+
+async def test_a_loop_keeps_its_version_when_another_branch_goes_back_to_the_full_chat(chat: Chat) -> None:
+    await chat.plan(through=3)
+    await chat.say("question 4")
+    loop = await a_loop_begins(chat, "question 5")
+    await commands.undo(chat.store, chat.session)
+    await chat.say("another question 5")
+
+    answer = await chat.ask([*loop, result("found")])
+
+    assert await chat.in_effect() == (0, False)
+    assert answer.status_code == 200 and compacted(chat.sent[-1].body) and nothing_misplaced(chat)
+    assert reasoning(chat.sent[-1].body["messages"]) == 2  # the answer to question 4, and the tool call
+
+
+async def test_a_reply_inside_a_loop_from_before_the_version_doesnt_make_it_accepted(chat: Chat) -> None:
+    loop = await a_loop_begins(chat, "another question 4")
+    await chat.plan(through=3)
+    chat.rule = reject(compacted, 529)
+    await chat.say("question 4")
+    chat.reply = A_TOOL_CALL
+    second_call = await chat.ask([*loop, result("found")])  # sent without the version
+
+    chat.reply = AN_ANSWER
+    await chat.ask([*loop, result("found"), reply_in(second_call), result("found more")])
+    on_trial = await chat.in_effect()
+    chat.rule = reject(compacted)
+    answer = await chat.say("question 4")
+
+    assert on_trial == (1, True)
+    assert answer.status_code == 200 and as_the_client_wrote_it(chat)
+    assert await chat.in_effect() == (0, False)
+
+
+async def test_a_loop_from_before_a_plan_says_nothing_about_the_plans_undo(chat: Chat) -> None:
+    """Both are version 0, but the undo leaves out the earlier reasoning and the loop still has it."""
+    loop = await a_loop_begins(chat, "another question 4")
+    await chat.plan(through=3)
+    await chat.say("question 4")
+    await commands.undo(chat.store, chat.session)
+    chat.rule = reject(lambda body: not compacted(body), 529)
+    await chat.say("question 5")
+
+    chat.rule = ACCEPT
+    answer = await chat.ask([*loop, result("found")])
+    on_trial = await chat.in_effect()
+    chat.rule = reject(lambda body: not compacted(body))
+    await chat.say("question 5")
+
+    assert answer.status_code == 200 and nothing_misplaced(chat)
+    assert on_trial == (0, True)
+    assert await chat.in_effect() == (1, False)
+
+
+def test_only_the_latest_turns_are_remembered() -> None:
+    turns = RecentTurns(size=2)
+    ways = {turn: Candidate(versions.EMPTY, True, number) for number, turn in enumerate("abc")}
+    turns.remember("a", ways["a"])
+    turns.remember("b", ways["b"])
+    turns.remember("a", ways["a"])  # its loop goes on
+    turns.remember("c", ways["c"])
+
+    assert turns.find("b") is None
+    # A version takes effect when a turn begins, not again on the loop's next requests.
+    assert turns.find("a") == Candidate(versions.EMPTY, False, 0)
+    assert turns.find("c") == Candidate(versions.EMPTY, False, 2)
 
 
 # --- The version's first request isn't answered ----------------------------------------------------
@@ -647,11 +774,8 @@ async def test_if_both_notes_are_lost_the_reply_in_the_chat_is_the_sign(
 async def test_if_both_notes_are_lost_a_tool_call_in_the_chat_is_the_sign(
     chat: Chat, no_note: pytest.MonkeyPatch
 ) -> None:
-    def result(content: str) -> dict[str, Any]:
-        return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": content}]}
-
     await chat.plan(through=3)
-    chat.reply = {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {}}
+    chat.reply = A_TOOL_CALL
     await chat.say("question 4")
     no_note.undo()
     chat.rule = reject(bad_image)
@@ -796,6 +920,34 @@ async def test_a_late_answer_for_a_version_accepted_long_ago_changes_nothing(
     # Back to the last version the API accepted, not to the one it answered last.
     assert answer.status_code == 200 and summaries(chat.sent[-1].body) == 2
     assert await chat.in_effect() == (2, False)
+
+
+async def test_no_try_again_if_the_same_request_would_go_out_just_like_before(chat: Chat) -> None:
+    """A slow request on another branch: its version has been accepted since, and the next one doesn't fit it."""
+    held = asyncio.Event()
+
+    async def rule(body: dict[str, Any]) -> int:
+        if bad_image(body):
+            await held.wait()
+            return 400
+        return 529 if summaries(body) > 1 else 200
+
+    await chat.plan(through=1)
+    chat.rule = rule
+    fork = chat.messages
+    slow = asyncio.create_task(chat.ask([*fork, user("bad image")]))
+    await chat.until_on_trial(1)
+    await chat.say("question 4" + LONG)
+    await chat.say("question 5" + LONG)
+    await chat.plan(through=len(fork) + 1)
+    await chat.say("question 6")
+    on_trial = await chat.in_effect()
+    held.set()
+    answer = await slow
+
+    assert on_trial == (2, True) and await chat.in_effect() == (2, True)
+    assert answer.status_code == 400 and answer.headers.get_list("x-should-retry") == ["false"]
+    assert [summaries(sent.body) for sent in chat.sent if bad_image(sent.body)] == [1]
 
 
 @pytest.mark.parametrize("meanwhile", ["undo", "a new plan"])
@@ -960,27 +1112,38 @@ async def test_two_at_once_after_undoing_a_version_without_an_answer(chat: Chat,
     assert await chat.in_effect() == (0, False)
 
 
-async def test_if_another_plan_is_made_while_a_request_is_prepared_the_clients_own_goes_out(
-    chat: Chat, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("with_an_accepted_plan", [False, True])
+async def test_if_another_plan_is_made_while_a_request_is_prepared_the_version_in_effect_is_used(
+    chat: Chat, monkeypatch: pytest.MonkeyPatch, with_an_accepted_plan: bool
 ) -> None:
     """The version the request was going to use is no longer the pending one, so it can't take effect."""
+    if with_an_accepted_plan:
+        await chat.plan(through=1)
+        await chat.say("question 4" + LONG)
+    before = await chat.in_effect()
     promote = versions.promote_pending
 
     async def a_moment_too_late(*args: Any) -> bool:
         monkeypatch.undo()
-        await commands.create(chat.store, chat.session, summarize_through=3)
+        await commands.create(chat.store, chat.session, summarize_through=5)
         return await promote(*args)
 
-    await chat.plan(through=1)
+    await chat.plan(through=3)
     monkeypatch.setattr(versions, "promote_pending", a_moment_too_late)
-    await chat.say("question 4")
-    own_request = as_the_client_wrote_it(chat)
-    answer = await chat.say("question 5")
+    sent = []
+    for number in (5, 6):
+        answer = await chat.say(f"question {number}")
+        assert answer.status_code == 200 and nothing_misplaced(chat)
+        sent.append(summaries(chat.sent[-1].body) if with_an_accepted_plan else as_the_client_wrote_it(chat))
 
-    assert own_request
-    assert answer.status_code == 200 and as_the_client_wrote_it(chat)
+    assert sent == ([1, 1] if with_an_accepted_plan else [True, True])
+    record = (await recorded(chat.app))[-2]  # the first of the two
+    assert (record.liber_outcome, record.plan_version) == (
+        ("rendered", 1) if with_an_accepted_plan else ("passthrough", None)
+    )
     state = await chat.state()
-    assert state.applied.number == 0 and state.pending is not None and state.pending.number == 2
+    assert await chat.in_effect() == before
+    assert state.pending is not None and state.pending.number == before[0] + 2
 
 
 # --- Liber doesn't make the same plan again ---------------------------------------------------------

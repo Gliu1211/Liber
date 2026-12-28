@@ -41,7 +41,7 @@ from liber.model.anthropic import ParsedRequest, RecentRequests
 from liber.model.items import Item
 from liber.pipeline import Prepared, prepare
 from liber.plan import trial as trials
-from liber.plan.policy import plan_policy
+from liber.plan.policy import RecentTurns, plan_policy
 from liber.plan.suggest import suggest_policy
 from liber.plan.trial import Trial
 from liber.proxy.forward import (
@@ -103,6 +103,7 @@ def create_app(
     app.state.pending_writes = set()
     # The latest request of each recent conversation, so the next one only hashes what's new (ADR 0007).
     app.state.recent_requests = RecentRequests()
+    app.state.recent_turns = RecentTurns()  # how they were sent, so a tool loop goes on the way it began
     app.state.blobs = BlobStore(settings.blobs_dir)  # offloaded and summarized originals (§4, ADR 0021)
     # (session, plan version) pairs whose originals are stored, or being stored: every request of a
     # version replaces the same items, so they're written once, not on every request.
@@ -125,7 +126,9 @@ async def proxy_messages(request: Request) -> Response:
     body = await request.body()
 
     # §3 steps 2-5. prepare() never raises; on any problem it hands back the client's own bytes.
-    prepared = await prepare(app.state.store, body, app.state.recent_requests, app.state.plan_policy)
+    prepared = await prepare(
+        app.state.store, body, app.state.recent_requests, app.state.plan_policy, app.state.recent_turns
+    )
     record = start_record(request, body, prepared, settings.record_bodies)
     if prepared.plan_version:
         spawn_keep_originals(app, prepared)
@@ -185,9 +188,9 @@ async def proxy_other(request: Request) -> Response:
 async def settle_trial(app: FastAPI, trial: Trial | None, record: RequestRecord) -> tuple[bool, Trial | None]:
     """Act on the status of an answer to a request that used a plan version on trial (plan/trial.py).
 
-    Returns whether to tell the client to try again: only if the rejected version is out of effect,
-    so that the same request now goes out without it. And the trial, if the API accepted the version
-    but that couldn't be written down. Never raises: the client gets its answer either way (hard rule 1).
+    Returns whether to tell the client to try again: only if the same request now goes out without
+    the rejected version. And the trial, if the API accepted the version but that couldn't be
+    written down. Never raises: the client gets its answer either way (hard rule 1).
     """
     if trial is None or record.status_code is None:
         return False, None
@@ -200,15 +203,15 @@ async def settle_trial(app: FastAPI, trial: Trial | None, record: RequestRecord)
             return False, trial
     elif record.status_code == 400:  # any other status says nothing about the version
         try:
-            now_on, went_back = await trials.note_rejected(app.state.store, trial)
+            rejection = await trials.note_rejected(app.state.store, trial)
         except Exception as exc:  # it stays on trial: the chat's next 400 tries again
             log.warning("going_back_failed", **about, error=type(exc).__name__)
             return False, None
-        if went_back:
+        if rejection.went_back:
             record.plan_rejected = True
             # Without the API's message: it can quote the conversation, which is never logged.
-            log.warning("plan_rejected", **about, now_on=now_on, request_id=record.upstream_request_id)
-        return now_on != trial.version, None
+            log.warning("plan_rejected", **about, now_on=rejection.in_effect, request_id=record.upstream_request_id)
+        return rejection.try_again, None
     return False, None
 
 

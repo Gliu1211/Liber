@@ -182,20 +182,31 @@ on every turn. The user can still make a plan by hand. A rejected undo doesn't s
   outside the response body, an error is now recorded and logged only by its type. So the message of an
   error that arrives in the middle of a streamed reply is no longer kept anywhere.
 - **Which replies count (rule 2).** Liber knows when it first saw a message, but not when a reply was
-  written. So a reply counts if the message it answers came in since the version took effect, and if
-  the version fits the chat it stands in. After a message that was sent before and then again, it
-  doesn't count: the client may have kept the older reply. The gap left by a fallback (Consequences)
-  is also there for a request that went out unedited because the client asked for that.
+  written. So a reply counts if the user's message it answers came in since the version took effect,
+  and if the version fits the chat it stands in. After a message that was sent before and then again,
+  it doesn't count: the client may have kept the older reply. The gap left by a fallback (Consequences)
+  is also there for a request that went out unedited because of the client's own settings, or because
+  Liber doesn't know the model.
 - **Another branch during a trial.** The user goes back in the chat, past the messages the version is
   about, and goes on from there. Such a request now goes out the way the kept state has it. With
   Liber's usual rule it would lose its earlier reasoning, and once Liber went back, its reply would no
-  longer fit.
+  longer fit. If the version is accepted instead, the usual rule is back from that branch's next turn.
+- **A tool loop goes on the way it began.** While a loop runs on one branch of a chat, the version in
+  effect can change on another. The loop's reasoning then no longer fitted, so the API dropped it, or
+  rejected the loop's next request where dropping can't be asked for (Sonnet 5.5 with `between_tools`).
+  That is older than this ADR, but a trial's end was one more way to get there. Liber now remembers how
+  each turn's first request went out, and sends the rest of its loop the same way. It remembers the
+  latest 100 turns, in memory only: after a restart in the middle of a loop, that loop has the old
+  problem. So a request in a loop says nothing about a version on trial, nor does a reply to tool
+  results.
 - **Undoing a version that got no answer** leads to the version that was kept. If the API rejects that
   request too, the reasoning the undo left out comes back, but the version in effect is the same. So
   the answer doesn't say "try again" (rule 4), and no rejection is shown.
 - **A 400 for a version that is no longer in effect** (another one took effect first, or another request
-  was rejected first) also gets `x-should-retry: true`, as rule 4 says. It takes nothing back, so it
-  isn't logged or shown as a rejection.
+  was rejected first) also gets `x-should-retry: true`, as rule 4 says. The exception is the kept
+  version: a request that the newer one doesn't fit would go out just as before. Such a 400 takes
+  nothing back, so it isn't logged or shown as a rejection.
 - **A plan made while a request is being prepared** (a few milliseconds) replaces the version that
   request was about to use. The request then went out with a version that never took effect, so its
-  reply didn't fit the next one. That is older than this ADR. Now the client's own request goes out.
+  reply didn't fit the next one. That is older than this ADR. Now the request goes out with the version
+  that is in effect.
