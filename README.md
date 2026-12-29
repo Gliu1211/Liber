@@ -273,7 +273,7 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `LIBER_SUGGEST_KEEP_TOKENS` | `20000` | A suggested plan keeps the newest turns as they are until they hold this many tokens (whole exchanges). |
 | `LIBER_SUGGEST_MIN_SAVING_TOKENS` | `10000` | A plan is suggested only if it saves at least this many tokens per request… |
 | `LIBER_SUGGEST_MIN_SAVING_SHARE` | `0.1` | …and at least this share of the latest request's size. |
-| `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok; `output` is optional, only Tier 2 uses it). `cache_write` is the price for the five-minute cache; for the one-hour cache, Liber takes 2 × `input`. Replaces the whole default table. |
+| `LIBER_PRICING` | see `liber/config.py` | Prices per model for plan cost estimates (JSON: model prefix → `input`, `cache_write`, `cache_read` in $/MTok; `output` is optional, only the evals use it). `cache_write` is the price for the five-minute cache; for the one-hour cache, Liber takes 2 × `input`. Replaces the whole default table. |
 | `LIBER_WORKER_API_KEY` | unset | API key for the background worker (summaries, exact token counts) and for consults (`liber_ask_chat`). Unset: the worker is off, plans can't summarize and chats can't be asked. Never stored or logged. |
 | `LIBER_SUMMARY_MODEL` | `claude-haiku-5-5` | The model that writes summaries and topic labels. Models that always think (such as Opus and Sonnet 5.5 and 5.6) are supported (not yet tried against the real API); their thinking is billed as output ([ADR 0026](docs/decisions/0026-summary-models-that-always-think.md)). |
 | `LIBER_CARRY_FORWARD_REASONING` | `false` | Experiment (ADR 0004 A5): add "earlier decisions and why" notes, from the summarized turns' thinking text, to each summary. |
@@ -356,6 +356,33 @@ over earlier runs. Two things to know when reading it
   don't use prompt caching, which real chats rely on, so it doesn't tell you what a chat would save.
 
 It refuses to run without `--live` and never runs in CI.
+
+### What a chat costs with prompt caching (calculated, free)
+
+```bash
+uv run python -m liber.evals.cost
+```
+
+With prompt caching, fewer tokens don't have to cost less: a plan changes the history, so most of it is
+saved in the cache again. This plays six scripted chats through Liber to a stand-in API that keeps a cache by
+Anthropic's documented rules, and prints what each chat would cost in four ways
+([ADR 0030](docs/decisions/0030-measure-cost-with-prompt-caching.md)):
+- without any compaction;
+- with the client's own, as Claude Code does it;
+- with Liber, where you accept every suggestion and it takes effect after the next break;
+- with Liber applying its suggestion itself past the threshold (`LIBER_THRESHOLD_AUTO_APPLY`).
+
+Each for the five-minute cache (Claude Code with an API key) and the one-hour cache (with a subscription).
+The report also lists where Liber costs more. It needs no key, sends nothing, and takes a minute or two.
+
+- `--model claude-sonnet-5-6`: another model. It has to be in the price table and have a 1M context window.
+- `--closed-in-breaks`: as if you closed Claude Code in every break. Left open, with the one-hour cache, it
+  compacts a chat of 200,000 tokens or more by itself after about an hour.
+
+It uses the built-in prices (`liber/config.py`), not your `LIBER_PRICING`.
+
+**Don't quote its numbers yet.** The caching rules come from the docs, and no real request has confirmed them
+so far. The chats are scripts, too: they show when Liber pays off, not what yours would cost.
 
 Tests run fully offline. A fake upstream is plugged into the proxy's httpx client, plus a real
 uvicorn server on localhost for the streaming-timing tests. No API key is needed.

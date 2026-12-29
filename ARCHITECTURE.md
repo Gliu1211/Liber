@@ -284,6 +284,12 @@ Results are written to `evals/results/latest.json` and compared to the committed
 - **Cost:** from the `usage` of every call a condition needs, input and output: its questions, the client's compaction call, and Liber's background summary calls. The tasks don't use prompt caching, so these costs compare conditions; they don't predict what a real chat saves.
 - Tier 2 is a **release gate**, not a merge gate: results are tracked over time in `evals/history/`, and a regression blocks a release until diagnosed.
 
+### Cost with prompt caching (calculated, free; [ADR 0030](docs/decisions/0030-measure-cost-with-prompt-caching.md))
+- Real chats use prompt caching, so what Liber saves in dollars depends on what is read from the cache and what is saved there again. `liber/evals/cost.py` sends scripted chats through Liber's real request path to a stand-in API that keeps a cache by the documented rules (`liber/evals/prompt_cache.py`).
+- **Four ways per chat:** no compaction; the client's own; Liber with its suggestions applied after breaks; Liber with its suggestion applied past the threshold. Each with the five-minute and the one-hour cache. In both ways with Liber, the client still compacts if the chat gets that far.
+- **Claims:** always both comparisons (with no compaction and with the client's own), always with the chats where Liber costs more, never one headline number, and none at all until a paid check has compared the rules with real requests (step 2 of the ADR).
+- It's not a gate: CI runs its tests only.
+
 ### Tracing and diagnosis
 - Every plan application and compaction decision is logged with before/after token counts, the plan version, and the validator result; Langfuse export is optional.
 - When an eval regresses, the PR (or an issue) includes a short diagnosis: which fixture failed, which trace shows why, and what the fix changes.
@@ -329,6 +335,8 @@ liber/
     tokens.py  summarize.py  topics.py
   dashboard/          Jinja templates + HTMX routes
   evals/              harness, metrics, replay
+    prompt_cache.py   the provider's caching rules: what a request reads and saves (§12, ADR 0030)
+    cost.py           what scripted chats cost with prompt caching, with Liber and without (§12)
 tests/
   fixtures/           recorded requests/responses (scrubbed of keys)
 evals/

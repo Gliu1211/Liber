@@ -1068,3 +1068,27 @@ Template:
   - A consult copies the chat's cache markers. In a one-hour chat, the worker's key then pays 2 times the input price to write the whole chat, not 1.25 times. Consults could ask for five minutes instead.
   - The suggestion could say when Claude Code will compact the chat first (last point above).
 - Next step: step 1 of ADR 0030 (the calculator), as its own PR (not started). The rule it was waiting for is fixed now. It's the owner's to start.
+
+## 2026-12-29 — A calculator for cost with prompt caching (ADR 0030, step 1)
+- Done, as the owner asked: `uv run python -m liber.evals.cost` says what six scripted chats cost with prompt caching, without Liber and with it. It needs no key, sends nothing, and takes about 1.5 minutes on four cores.
+  - `liber/evals/prompt_cache.py`: the API's caching rules, from its docs. A request and its time go in; the tokens read, saved and not cached come out.
+  - `liber/evals/cost.py`: plays each chat in ADR 0030's four ways, through Liber's real request path and worker, against a stand-in API. It adds up input and output at list prices, with Liber's summary calls and the client's own compactions.
+- **Its numbers aren't in this entry on purpose.** ADR 0030 allows no published result before step 2 has checked the rules, and this repo is public. The command prints them.
+- Decisions:
+  - **The client's own compaction includes what Claude Code does in a long break.** With the one-hour cache, it compacts a chat of 200,000 tokens or more after about an hour, if it's left open. ADR 0030 names only the limit of 367,000 tokens. But this is Claude Code's default, and without it Liber would look better than it is in most cases. `--closed-in-breaks` leaves it out.
+  - **A suggestion is accepted as soon as there is one.** That's the plain reading of the ADR, and not the best moment for the user (first follow-up below).
+  - "Several days" is there twice. After a long day the chat is past those 200,000 tokens, after a short one it isn't, and that decides who shortens it at night: Claude Code or Liber.
+  - Sizes and times are assumptions, and the report lists them. Other sizes moved a result by up to 6.5 points (tried: reasoning and answers 10% longer and shorter, a system prompt of 11,000 tokens instead of 40,000, a summary by Claude Code of half and twice the size). "Cheaper" never turned into "dearer" or the other way round. Still, results that are a few points apart are as good as equal.
+- How it was checked, besides 91 tests (throwaway scripts, all offline):
+  - The two chats of ADR 0030 again, with the old throwaway cache and the new one side by side: they agree on each of 960 requests, and give the ADR's eight amounts.
+  - More than 180,000 random requests, against a second version of the caching rules that compares whole texts instead of hashes: no difference.
+  - The 24 bills without Liber, worked out again from sizes and times alone: no difference. In the 24 with Liber, every request reads what the one before it left, or a plan, a compaction or a break explains why not.
+  - "Extra reasoning", in eight cases where the model really reasons that much more after the first plan: after breaks, the saving is gone to the cent. Past the threshold, 5% to 29% of it is left, because the plans come sooner.
+  - Each rule in both files was broken on purpose, one at a time (110 ways). A test fails for all but one, which changes no bill.
+- Review: independent reviewer run. Fixed: this entry had the numbers in it, and said that sizes hardly matter; the report didn't list what it assumes; "extra output" was right only for reasoning; a note about the summaries' cost could be wrong; no test had both a plan and the client's compaction.
+- **Not verified:** anything on the real API. That's step 2. Until then, the report also says what a chat would cost more if a plan makes the system prompt and the tools be saved again (the ADR's question 1).
+- **Proposed follow-ups (owner to decide):**
+  - **A waiting plan doesn't grow.** While it waits for a break, there are no new suggestions, so what has become old since then stays in the chat. Accepted right before each break, the same button costs less than accepted as soon as possible, in all five cases where such a plan took effect. Liber could offer the newer, larger plan while the old one waits, or extend it when the break comes. This needs an ADR.
+  - With the one-hour cache, the suggestion could say when Claude Code will compact the chat first (already proposed on 2026-12-28).
+- make check: all its parts pass, run side by side: format, lint, types, 1,152 tests, Tier 1 gate (baseline untouched).
+- Next step: step 2 of ADR 0030 (`--live`: about 40 real requests, $2 to $2.50, run by the owner), as its own PR (not started). It's the owner's to start.
