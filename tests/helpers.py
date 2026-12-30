@@ -36,9 +36,8 @@ NONSTREAM_FIXTURE = FIXTURES / "message_nonstream.json"
 SECRET_API_KEY = "sk-ant-api03-SECRET-test-key-never-store-me"
 SECRET_BEARER = "Bearer SECRET-oauth-token-never-store-me"
 
-# Marks a test of Unix permission bits. Windows has none: Python reports 0o666 or 0o777 there, whatever
-# mode was asked for. ~/.liber is private on Windows because it inherits the access list of the user's
-# profile folder, which these tests can't check.
+# Marks a test of Unix permission bits. Windows has access lists instead. Python's st_mode doesn't show
+# them, so there these tests can't tell whether a file is private.
 needs_unix_permissions = pytest.mark.skipif(os.name != "posix", reason="Windows has no Unix permission bits")
 
 MESSAGES_BODY: dict[str, Any] = {

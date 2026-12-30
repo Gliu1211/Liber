@@ -35,14 +35,18 @@ def test_blobs_are_stored_by_hash_once(tmp_path: Path) -> None:
 
 @needs_unix_permissions
 def test_blobs_are_readable_only_by_the_owner(tmp_path: Path) -> None:
-    root = tmp_path / "blobs"
+    blobs = BlobStore(tmp_path / "blobs")
     data = b"the original"
+    digest = hashlib.sha256(data).hexdigest()
 
-    path = BlobStore(root).put(hashlib.sha256(data).hexdigest(), data)
+    path = blobs.put(digest, data)
+    path.write_bytes(b"bit rot")
+    blobs.put(digest, data)  # rewrites the damaged blob
+    blobs.put(digest, data)  # finds it intact
 
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-    assert stat.S_IMODE(root.stat().st_mode) == 0o700  # the store's root too
+    assert stat.S_IMODE(blobs.root.stat().st_mode) == 0o700  # the store's root too
 
 
 def test_a_blob_must_match_its_hash_and_names_cannot_escape_the_store(tmp_path: Path) -> None:
