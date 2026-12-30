@@ -30,6 +30,7 @@ from liber.worker.summarize import NOTES_SYSTEM
 
 ANTHROPIC_VERSION = "2023-06-01"
 RETRY_STATUSES = {408, 409, 429, 500, 502, 503, 504, 529}  # what the SDK itself would retry
+TURNED_AWAY = {429, 529}  # of these, the ones that say the API did nothing: a rate limit, an overload
 RETRY_DELAYS = (2.0, 4.0, 8.0, 16.0)  # seconds between attempts
 
 
@@ -64,19 +65,24 @@ class HttpMessagesApi:
         self.http = httpx.AsyncClient(base_url=base_url, headers=headers, timeout=600.0, transport=transport)
         self.delays = delays
 
-    async def send(self, request: dict[str, Any], betas: tuple[str, ...]) -> ApiResult:
-        """The API's answer; rate limits, overloads and network errors are tried again after a wait."""
+    async def send(
+        self, request: dict[str, Any], betas: tuple[str, ...], path: str = "/v1/messages", never_twice: bool = False
+    ) -> ApiResult:
+        """The API's answer; rate limits, overloads and network errors are tried again after a wait.
+
+        `never_twice`: not if the API may already have worked on the request, and only the answer got lost."""
         headers = {"anthropic-beta": ",".join(betas)} if betas else {}
+        worth_retrying = TURNED_AWAY if never_twice else RETRY_STATUSES
         body = pipeline.encode_request(request)
         for delay in (*self.delays, None):
             try:
-                response = await self.http.post("/v1/messages", content=body, headers=headers)
+                response = await self.http.post(path, content=body, headers=headers)
             except httpx.TransportError as exc:
-                if delay is None:
+                if delay is None or never_twice:
                     return ApiResult(0, {"error": {"message": f"network error: {type(exc).__name__}"}})
                 await asyncio.sleep(delay)
                 continue
-            if response.status_code in RETRY_STATUSES and delay is not None:
+            if response.status_code in worth_retrying and delay is not None:
                 await asyncio.sleep(delay)
                 continue
             return ApiResult(response.status_code, decoded(response))

@@ -90,6 +90,7 @@ class Block:
 class Entry:
     """A saved row of blocks."""
 
+    tokens: int
     lifetime: int  # seconds
     last_used: float
 
@@ -102,13 +103,21 @@ class PromptCache:
         self.count_tokens = count_tokens
         self.entries: dict[str, Entry] = {}  # by Block.start
 
-    def send(self, request: dict[str, Any], at: float) -> CacheUse:
-        """What a request that starts at `at` (in seconds) reads and saves. Later ones find what it leaves."""
+    def send(self, request: dict[str, Any], at: float, counted: list[int] | None = None) -> CacheUse:
+        """What a request that starts at `at` (in seconds) reads and saves. Later ones find what it leaves.
+
+        `counted`: how many tokens the request has up to each of its markers, and in all, if the API has
+        counted them. Without it, the sizes of the blocks are added up."""
         blocks = blocks_of(request, self.count_tokens)
         refuse_what_the_api_refuses(request, blocks)
-        up_to = [0, *accumulate(block.tokens for block in blocks)]  # up_to[n]: the size of the first n blocks
+        marked = [n for n, block in enumerate(blocks, start=1) if block.lifetime]
+        # up_to[n]: the size of the first n blocks. It's needed only where a marker is, or was, and at the end.
+        if counted is None:
+            up_to = dict(enumerate(accumulate((block.tokens for block in blocks), initial=0)))
+        else:
+            up_to = {0: 0, **dict(zip([*marked, len(blocks)], counted, strict=True))}
         shortest = minimum_tokens(request["model"])
-        markers = [n for n, block in enumerate(blocks, start=1) if block.lifetime and up_to[n] >= shortest]
+        markers = [n for n in marked if up_to[n] >= shortest]
 
         # A, B and C, as the docs call them. As counts of blocks: read up to `a`, saved for an hour up to
         # `b`, and for five minutes up to `c`.
@@ -117,11 +126,13 @@ class PromptCache:
             a = max(self.entry_before(blocks, marker, at, only_one_hour=True) for marker in markers)
         b = max((n for n in markers if n > a and blocks[n - 1].lifetime == ONE_HOUR), default=a)
         c = max((n for n in markers if n > b), default=b)
+        if a:
+            up_to[a] = self.entries[blocks[a - 1].start].tokens  # an earlier request may have had its marker there
 
         for n in markers:
             block = blocks[n - 1]
             if n > a or not self.alive(block.start, at):
-                self.entries[block.start] = Entry(block.lifetime, last_used=at)
+                self.entries[block.start] = Entry(up_to[n], block.lifetime, last_used=at)
         used = [*markers, a] if a else markers
         for n in used:
             self.entries[blocks[n - 1].start].last_used = at  # it keeps the lifetime it was saved for
@@ -129,7 +140,7 @@ class PromptCache:
             read=up_to[a],
             written_1h=up_to[b] - up_to[a],
             written_5m=up_to[c] - up_to[b],
-            uncached=up_to[-1] - up_to[c],
+            uncached=up_to[len(blocks)] - up_to[c],
         )
 
     def entry_before(self, blocks: list[Block], marker: int, at: float, only_one_hour: bool = False) -> int:

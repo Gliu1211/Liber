@@ -1105,3 +1105,29 @@ Template:
 - Review: independent reviewer run, and a second agent checked the claims. No must-fix. Fixed: this entry first said that the mode has no effect on Windows with any Python, and the moved checks ran after one write only.
 - make check: all its parts pass on Windows, run side by side: format, lint, types, 1,151 tests (2 skipped), Tier 1 gate (baseline untouched).
 - Next step: unchanged, step 2 of ADR 0030.
+
+## 2026-12-30 — The paid check of the cost calculator is built (ADR 0030, step 2). The owner has to run it
+- Done, as the owner asked: `uv run python -m liber.evals.cost --live` compares the calculator's caching rules with the real API. **It hasn't been run yet**, so nothing is confirmed, and the calculator's numbers still can't be published.
+  - `liber/evals/cost_check.py` (new): a chat about a made-up log grows to about 60,000 tokens. From there it goes on twice with the same questions: 12 requests without Liber, and 12 through Liber with two plans. With the 16 before that, it's 40 requests.
+  - For each request, the API counts the tokens (free), the calculator says how many will be read from the cache and how many saved in it, and the API's `usage` says what was charged for.
+  - The report says whether it passed, answers the ADR's questions 1 and 2, and lists every request. If something is off, it says whether that's a caching rule or the token count.
+- Decisions:
+  - The calculator now takes the API's own counts (`PromptCache.send(counted=...)`). It only needs the sizes at the cache markers, so one count per request is enough, and two for the system prompt.
+  - The model reads the log page by page with a tool, and each page names the next one. That makes many small requests, like a real chat's, and the model can't take a shortcut.
+  - Liber's summaries come from the calculator's stand-in, not from a model. What they say makes no difference to the cache. Two pinned pages make the first plan's frozen block larger than 5,000 tokens, as the ADR asks.
+  - It stops by itself at $3 on Opus 5.6, and in proportion on other models. Without a working cache, the whole run would cost more than three times that.
+  - **A paid request whose answer gets lost isn't sent again.** The API may have done the work, and the second try would find the first one in the cache. That would look as if a caching rule were different. The check stops instead, and says that the request may have been billed. Rate limits and overloads are still tried again. (`never_twice` in `tier2_api.py`; Tier 2 retries as before.)
+  - Before the first paid request, the API counts one request with the setting that Liber adds with a plan. If it refuses the setting, that shows before it costs money, not after 28 requests.
+  - A request that is off doesn't stop the run: the ones that answer the two questions come last.
+  - Two runs within an hour don't find each other's text in the cache: the tool's description, which comes first in every request, is different in each run.
+- How it was checked, all offline (nothing was sent to the API):
+  - Tests against a fake API (43 cases). If it follows the documented rules, the check passes. If it breaks a rule (five ways) or counts wrong, the check doesn't pass, and the report names the requests.
+  - The real command over HTTP, against a second stand-in: other token sizes, and the second version of the caching rules from step 1. Also with server errors, an overload, a connection that breaks, a refused setting, Ctrl+C and Sonnet 5.6.
+  - 250 runs with random token sizes, replies and amounts of reasoning, and with a changed rule in about half of them: 232 ended as they should, and 18 reached the limit. That happens if the model reasons about 1,500 tokens or more per request. Asking for the next page should take far less.
+  - Each rule in the new code was broken on purpose, one at a time (128 ways). A test fails for each, except for one line that only guards against a race.
+  - The calculator's own report is the same as before, byte for byte.
+- Review: independent reviewer run. Fixed: a request that was sent twice after a network error looked like a wrong caching rule; the setting was first tried after 28 paid requests; the report was lost if it couldn't be saved; a request without a usable answer wasn't mentioned; the table left out the totals, and a test would have passed with "calculated" and "charged" swapped; "not covered" was too short. Not done: stopping as soon as a request is off (see above).
+- **Not covered by the check:** entries that expire, markers for five minutes, how far back a marker looks, the shortest text that is saved, and that each model has a cache of its own. The calculator still has these from the docs alone.
+- **Not verified:** that the real API takes these requests, and what a run costs. The amounts in the README are the ADR's estimate.
+- make check: all its parts pass, run side by side: format, lint, types, 1,204 tests, Tier 1 gate (baseline untouched).
+- Next step: the owner runs it and shares the report (`evals/results/cost-check-*.md`). If it passed, the two answers go into the docs, and the notes that say "don't quote these numbers yet" can go. If not, the calculator is corrected first. Step 3 of the ADR (the owner's real chats) is the owner's to start.
