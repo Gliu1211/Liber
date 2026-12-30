@@ -1132,8 +1132,9 @@ Template:
 - make check: all its parts pass, run side by side: format, lint, types, 1,204 tests, Tier 1 gate (baseline untouched).
 - Next step: the owner runs it and shares the report (`evals/results/cost-check-*.md`). If it passed, the two answers go into the docs, and the notes that say "don't quote these numbers yet" can go. If not, the calculator is corrected first. Step 3 of the ADR (the owner's real chats) is the owner's to start.
 
-## 2026-12-30 — Plan for a larger quality test (ADR 0032, Proposed)
+## 2026-12-30 — Plan for a larger quality test (ADR 0032)
 - Done: the owner sent a proposal for a larger evaluation (summary model and strategy compared in a 2 × 3 table, 40 tasks, a reliability suite, 1,735 runs) and asked for an ADR and a plan before anything is paid for. That's [ADR 0032](decisions/0032-a-larger-quality-test.md). **Nothing is built, and nothing was sent to the API.**
+- **Owner decision (2026-12-30): ADR 0032 accepted** as written.
 - What checking the proposal showed (all offline: the results of the past runs, simulations, and the API's docs):
   - Today's seven tasks can't tell Liber with notes from the simulated client's compaction: in the last two runs both scored the same on all seven. Repeats add almost nothing: in 114 of 120 cases they all agreed (blank answers left out).
   - Most of the proposal is right and is taken over. What changes: one run per task instead of two to five, Liber's default settings in the main comparison with a result of its own for notes, four kinds of comparison reported apart instead of one average, the API's own compaction as the opponent instead of our one-paragraph prompt, and no judge. That's 390 to 498 runs for about $105 to $135, where the proposal would cost about $475.
@@ -1143,9 +1144,8 @@ Template:
 - An independent reviewer read it twice and found six serious problems. Each led to a change. Two examples: notes were part of every main result although they're off by default, and the last step compared Haiku with Sonnet.
 - **Not verified:** everything about the API's compaction comes from its docs. The prices rest on assumed sizes. The first run (about $5) checks both.
 - **Proposed follow-ups (owner to decide):**
-  - ADR 0032's status. Its steps start only if the owner accepts it, one at a time.
   - ADR 0026 (summary models that always think) is still Proposed, and two of the seven conditions rely on it.
   - Long exchanges, a small fix: let long entries use the room that short ones leave. The summary model would see about twice as much within the same limit (calculated, not built).
   - Long exchanges, the larger one: summarize them in parts. It needs an ADR of its own.
   - The run of 2026-12-28 isn't in `evals/history/`; the owner has the files.
-- Next step: unchanged, the owner runs the paid check of ADR 0030 (step 2). ADR 0032 waits for the owner's decision.
+- Next step: step 1 of ADR 0032 (the three missing reliability tests), as its own PR (not started). It's the owner's to start. Still open: the owner's run of the paid check (ADR 0030, step 2) and the decision on ADR 0026.

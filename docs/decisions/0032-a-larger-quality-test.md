@@ -1,6 +1,6 @@
 # 0032 — A larger quality test: does Liber's way of compacting keep more?
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-30)
 - Date: 2026-12-30
 
 ## Context
