@@ -296,6 +296,13 @@ Settings are environment variables prefixed with `LIBER_` (see `liber/config.py`
 | `make test` | Tests only |
 | `make eval` | Tier 1 offline evals: replay the session fixtures, write `evals/results/latest.json` |
 
+Tests run fully offline. A fake upstream is plugged into the proxy's httpx client, plus a real
+uvicorn server on localhost for the streaming-timing tests. No API key is needed.
+
+How the work is organized (sessions, hooks, the reviewer agent, the eval gate) is described in
+[CLAUDE.md](CLAUDE.md) and ARCHITECTURE.md §15. Design decisions not already in ARCHITECTURE.md
+are recorded in [docs/decisions/](docs/decisions/).
+
 ### Tier 1 evals (the merge gate's numbers)
 
 `make eval` replays every session in `tests/fixtures/sessions/` as the requests a client would
@@ -398,16 +405,10 @@ and what the API charged for. The check has passed if the two are never more tha
 
 - It needs an Anthropic API key, from `ANTHROPIC_API_KEY` or typed in when it asks. The key is only sent to the
   API.
-- It stops by itself when it has cost $3 on Opus 5.6 ($1.50 on Sonnet 5.6), or with Ctrl+C.
+- It stops by itself once it has cost $3 on Opus 5.6 ($1.50 on Sonnet 5.6). Ctrl+C stops it, too.
+- If a line says "off by", let it go on: the requests that tell most come last.
 - However it ends, it saves a report in `evals/results/`, which git ignores.
 - It never runs in CI.
-
-Tests run fully offline. A fake upstream is plugged into the proxy's httpx client, plus a real
-uvicorn server on localhost for the streaming-timing tests. No API key is needed.
-
-How the work is organized (sessions, hooks, the reviewer agent, the eval gate) is described in
-[CLAUDE.md](CLAUDE.md) and ARCHITECTURE.md §15. Design decisions not already in ARCHITECTURE.md
-are recorded in [docs/decisions/](docs/decisions/).
 
 ## Privacy
 

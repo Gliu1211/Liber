@@ -15,16 +15,13 @@ What it does:
 2. From there it goes on twice, with the same questions: once without Liber, and once through Liber with a
    plan and then a second one.
 3. Each request passes through `WatchedApi`. The API counts its tokens, which is free. The calculator says how
-   many of them are read from the cache and how many are written to it. Then the request is sent, and the API
-   says what it charged for.
+   many of them will be read from the cache and how many will be written to it. Then the request is sent, and
+   the API says what it charged for.
 4. The report puts the two side by side. The check has passed if they are at most 500 tokens apart, for every
    request.
 
 Liber is the real app, but its summaries come from a stand-in (cost.StandInSummaryModel): what they say makes
-no difference to the cache.
-
-Not covered: entries that expire, markers for five minutes, and how far back a marker looks (20 blocks). The
-run is too short for the first and the last, and all its markers ask for an hour.
+no difference to the cache. Some of the calculator's rules never matter in a run this short: `NOT_COVERED`.
 """
 
 import asyncio
@@ -63,10 +60,17 @@ from liber.evals.replay import encode_like_a_client
 from liber.evals.tier2_api import FINISHED, ApiResult, HttpMessagesApi, decoded, error_message, stopped
 from liber.model.cache_lifetime import ONE_HOUR
 from liber.plan import commands
+from liber.plan.thinking import bind_thinking
 
 TOLERANCE = 500  # tokens (ADR 0030)
 MAX_OUTPUT = 8_000  # tokens per reply, with its reasoning. These questions need a small part of that
 RESULTS = Path("evals/results")  # git ignores this folder
+NOT_COVERED = (
+    "Not covered: entries that expire, markers for five minutes, how far back a marker looks, the shortest text that "
+    "is saved, and that each model has a cache of its own."
+)
+MESSAGES = "/v1/messages"
+COUNT_TOKENS = "/v1/messages/count_tokens"
 
 # The parts of the run.
 GROWING = "growing"
@@ -168,7 +172,7 @@ def charged_for(usage: dict[str, Any]) -> CacheUse:
 
 
 class ApiError(Exception):
-    """The API answered with an error, or not at all (status 0)."""
+    """The API answered with an error, or no answer came (status 0)."""
 
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
@@ -185,7 +189,8 @@ class WatchedApi:
         # that. If the cache didn't work at all, it would be more than three times that.
         self.limit = 0.75 * price.input
         self.cache = PromptCache()
-        self.requests: list[Checked] = []
+        self.sent = 0  # requests that cost money
+        self.requests: list[Checked] = []  # those that got their answer
         self.part = ""  # the script sets it
         self.system_sizes: list[int] = []  # tokens up to each of the two markers in the system prompt
         self.up_to_frozen_block = 0  # tokens up to the end of the first plan's frozen block
@@ -212,16 +217,17 @@ class WatchedApi:
     async def watch(self, body: dict[str, Any], betas: tuple[str, ...]) -> dict[str, Any]:
         """Has the request counted and calculated, sends it, and notes what it cost. Returns the answer."""
         if not self.system_sizes:
+            await self.try_the_setting(body)
             self.system_sizes = await self.sizes_of_system_prompt(body)
         size = await self.count(body, betas)
         if self.part == FIRST_PLAN and not self.up_to_frozen_block:
             frozen = body["messages"][0]["content"][0]  # it's in front of all that is left of the chat (D8)
             only_frozen = {**body, "messages": [{"role": "user", "content": [frozen]}]}
             self.up_to_frozen_block = await self.count(only_frozen, betas)
-        sent_at = time.time()
-        answer = await self.post("/v1/messages", body, betas)
         # The last marker is at the end of the request, so the size up to there is also the size in all.
-        calculated = self.cache.send(body, sent_at, counted=[*self.system_sizes, size, size])
+        calculated = self.cache.send(body, time.time(), counted=[*self.system_sizes, size, size])
+        self.sent += 1
+        answer = await self.post(MESSAGES, body, betas)
         self.note(calculated, answer["usage"])
         if self.meanwhile is not None:
             await self.meanwhile()
@@ -238,13 +244,23 @@ class WatchedApi:
     async def count(self, body: dict[str, Any], betas: tuple[str, ...] = ()) -> int:
         """The API's own count of a request's input tokens."""
         without_limit = {key: value for key, value in body.items() if key != "max_tokens"}  # not accepted here
-        return int((await self.post("/v1/messages/count_tokens", without_limit, betas))["input_tokens"])
+        return int((await self.post(COUNT_TOKENS, without_limit, betas))["input_tokens"])
 
     async def post(self, path: str, body: dict[str, Any], betas: tuple[str, ...]) -> dict[str, Any]:
-        result = await self.real.send(body, betas, path)
+        # If the answer to a paid request gets lost, it isn't sent again. The second try could find the first one
+        # in the cache, and that would look as if a caching rule were different.
+        result = await self.real.send(body, betas, path, never_twice=path == MESSAGES)
         if result.status != 200:
-            raise ApiError(result.status, f"{path} answered with {result.status}: {error_message(result)}")
+            status = f"status {result.status}" if result.status else "no answer"
+            raise ApiError(result.status, f"{path}: {status}, {error_message(result)}")
         return result.body
+
+    async def try_the_setting(self, body: dict[str, Any]) -> None:
+        """The setting that Liber adds with a plan is first needed after 28 paid requests. If the API doesn't take
+        it, that shows here, before the first one."""
+        edited = bind_thinking(body)
+        if edited.request is not None:
+            await self.count(edited.request, edited.betas)
 
     async def sizes_of_system_prompt(self, body: dict[str, Any]) -> list[int]:
         """The tokens up to each of the two markers in the system prompt, with the tools before it. The API only
@@ -368,11 +384,12 @@ def report(api: WatchedApi, model: str, when: datetime, stopped_by: str | None) 
             "",
             "## Every request",
             "",
-            "Input tokens. \"Off by\" is the largest difference between the calculator's numbers and the API's.",
+            'Input tokens. The calculation starts from the API\'s own count, which is free. "Off by" is the largest '
+            "difference between what was calculated and what was charged.",
             "",
             *table(REQUEST_COLUMNS, [request_row(n, one) for n, one in enumerate(api.requests, start=1)]),
             "",
-            "Not covered: entries that expire, markers for five minutes, and how far back a marker looks (20 blocks).",
+            NOT_COVERED,
         ]
     )
 
@@ -382,6 +399,10 @@ def result(api: WatchedApi, stopped_by: str | None) -> list[str]:
     lines = []
     if stopped_by:
         lines.append(f"**Not passed.** The run stopped early: {stopped_by}")
+        if api.sent > count:
+            lines.append(
+                "The last request got no usable answer, so it isn't in these numbers. It may have been billed."
+            )
     if wrong := wrong_ones(api):
         lines.append(
             f"**Not passed.** {len(wrong)} of {count} requests {'is' if len(wrong) == 1 else 'are'} off by more than "
@@ -468,12 +489,14 @@ def part_rows(api: WatchedApi) -> list[list[str]]:
 REQUEST_COLUMNS = [
     "#",
     "Part",
-    "Calculated: read",
-    "Calculated: written",
-    "Charged: read",
-    "Charged: written for an hour",
-    "Charged: written for five minutes",
-    "Charged: not cached",
+    "In all: counted",
+    "charged",
+    "Read: calculated",
+    "charged",
+    "Written: calculated",
+    "charged, for an hour",
+    "charged, for five minutes",
+    "Not cached: charged",
     "Off by",
 ]
 
@@ -481,9 +504,11 @@ REQUEST_COLUMNS = [
 def request_row(number: int, one: Checked) -> list[str]:
     calculated, charged = one.calculated, one.charged
     tokens = [
+        calculated.total,
+        charged.total,
         calculated.read,
-        calculated.written_1h,
         charged.read,
+        calculated.written_1h,  # all of it: every marker asks for an hour, and the last one is at the end
         charged.written_1h,
         charged.written_5m,
         charged.uncached,
@@ -511,10 +536,11 @@ def check(model: str, key: str, results: Path = RESULTS, transport: httpx.AsyncB
     if isinstance(sys.stdout, io.TextIOWrapper):
         # Written to a file on Windows, the output can't hold every character that an error message can.
         sys.stdout.reconfigure(errors="replace")
-    # Liber's own setting for where requests go. ANTHROPIC_BASE_URL may name the owner's everyday Liber.
-    real = HttpMessagesApi(key, Settings().upstream_base_url, transport)
-    api = WatchedApi(real, price_of(model))
-    print(f"About 40 requests to {model}. It stops by itself at ${api.limit:.2f}, or with Ctrl+C.")
+    results.mkdir(parents=True, exist_ok=True)  # if that can't be done, it should show before it costs money
+    url = Settings().upstream_base_url  # Liber's own. ANTHROPIC_BASE_URL may name the owner's everyday Liber
+    api = WatchedApi(HttpMessagesApi(key, url, transport), price_of(model))
+    host = httpx.URL(url).host  # where the key goes
+    print(f"About 40 requests for {model} to {host}. It stops by itself at ${api.limit:.2f}, or with Ctrl+C.")
     stopped_by = None
     try:
         asyncio.run(play_and_close(api, model))
@@ -524,10 +550,10 @@ def check(model: str, key: str, results: Path = RESULTS, transport: httpx.AsyncB
         stopped_by = f"{type(error).__name__}: {error}"
     now = datetime.now(UTC)
     text = report(api, model, now, stopped_by)
-    results.mkdir(parents=True, exist_ok=True)
+    print(f"\n{text}\n")  # first, in case it can't be saved
     path = results / f"cost-check-{now:%Y-%m-%d-%H%M%S}.md"
     path.write_text(text + "\n", encoding="utf-8")
-    print(f"\n{text}\n\nSaved as {path}. Your key isn't in it.")
+    print(f"Saved as {path}. Your key isn't in it.")
     return 0 if stopped_by is None and not wrong_ones(api) else 1
 
 

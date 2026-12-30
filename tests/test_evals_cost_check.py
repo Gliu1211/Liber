@@ -4,6 +4,7 @@ A fake API counts tokens, keeps a cache, and answers like a model that reads the
 documented rules, the check has to pass. If it breaks one of them, the check has to fail and say which.
 """
 
+import asyncio
 import io
 import json
 import re
@@ -114,7 +115,9 @@ class Ran:
         return next(line for line in self.report.splitlines() if line.startswith(f"{question}. "))
 
     def rows(self) -> list[list[int]]:
-        """The table of all requests, without the column with the part's name."""
+        """The table of all requests, without the column with the part's name: the number, the tokens as counted
+        and as charged; read, calculated and charged; written, calculated, and charged for an hour and for five
+        minutes; not cached; off by."""
         lines = [line for line in self.report.splitlines() if re.match(r"\| \d+ \|", line)]
         cells = [line.replace(",", "").strip("| ").split(" | ") for line in lines]
         return [[int(cell) for cell in [row[0], *row[2:]]] for row in cells]
@@ -223,23 +226,11 @@ def test_it_passes_if_the_api_follows_the_documented_rules(as_documented: Ran) -
 def test_the_report_has_what_the_api_charged_for(as_documented: Ran) -> None:
     api, rows = as_documented.api, as_documented.rows()
     assert [row[0] for row in rows] == list(range(1, 41))
-    for (_, *calculated, read, written_1h, written_5m, uncached, off_by), use in zip(rows, api.uses, strict=True):
+    for row, use in zip(rows, api.uses, strict=True):
+        _, counted, total, would_read, read, would_write, written_1h, written_5m, uncached, off_by = row
         assert CacheUse(read, written_5m, written_1h, uncached) == use
-        assert max(abs(calculated[0] - read), abs(calculated[1] - written_1h)) == off_by
-
-
-def test_the_report_has_the_cost_of_each_part(as_documented: Ran) -> None:
-    api = as_documented.api
-    price = cost.price_of(OPUS)
-    dollars = [cost.dollars(price, use, output) for use, output in zip(api.uses, api.outputs, strict=True)]
-    first = 0
-    for part, count in [("growing", 16), ("without a plan", 12), ("with a plan", 6), ("with a second plan", 6)]:
-        ones = slice(first, first + count)
-        line = next(line for line in as_documented.report.splitlines() if line.startswith(f"| {part} | {count} | "))
-        assert f"| {sum(api.outputs[ones]):,} |" in line
-        assert line.endswith(f"| ${sum(dollars[ones]):.2f} | ${sum(dollars[ones]):.2f} |")
-        first += count
-    assert f"40 requests, ${sum(dollars):.2f} at list prices" in as_documented.report
+        assert total == use.total and counted == would_read + would_write == total + 3
+        assert off_by == max(abs(would_read - read), abs(would_write - written_1h))
 
 
 def test_what_the_calculator_says_does_not_come_from_what_was_charged(as_documented: Ran) -> None:
@@ -287,15 +278,19 @@ class ForgetsOnce(FakeApi):
 @pytest.mark.parametrize(
     ("api", "answers", "request_number"),
     [
-        (ResetByTheSetting(), ("Yes", "No"), 29),
-        (ReadsTheFrozenBlock(), ("No", "Yes"), 35),
-        (ForgetsOnce(), ("No", "Not clear"), 35),
+        (ResetByTheSetting, ("Yes", "No"), 29),
+        (ReadsTheFrozenBlock, ("No", "Yes"), 35),
+        (ForgetsOnce, ("No", "Not clear"), 35),
     ],
 )
 def test_a_different_rule_is_found_and_named(
-    api: FakeApi, answers: tuple[str, str], request_number: int, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    api: type[FakeApi],
+    answers: tuple[str, str],
+    request_number: int,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    ran = run(api, tmp_path)
+    ran = run(api(), tmp_path)
     assert not ran.passed
     assert f"**Not passed.** 1 of 40 requests is off by more than {TOLERANCE} tokens: {request_number}." in ran.report
     assert "so a caching rule is different" in ran.report
@@ -332,11 +327,35 @@ class KeptForFiveMinutes(FakeApi):
         return httpx.Response(200, json=changed)
 
 
-def test_saving_for_another_lifetime_does_not_pass(tmp_path: Path) -> None:
-    ran = run(KeptForFiveMinutes(), tmp_path)
+@pytest.fixture(scope="module")
+def kept_for_five_minutes(tmp_path_factory: pytest.TempPathFactory) -> Ran:
+    return run(KeptForFiveMinutes(), tmp_path_factory.mktemp("results"))
+
+
+def test_saving_for_another_lifetime_does_not_pass(kept_for_five_minutes: Ran) -> None:
+    ran = kept_for_five_minutes
     assert not ran.passed
     for (*_, written_1h, written_5m, _, _), use in zip(ran.rows(), ran.api.uses, strict=True):
         assert (written_1h, written_5m) == (0, use.written_1h)
+
+
+def test_the_report_has_the_cost_of_each_part(kept_for_five_minutes: Ran) -> None:
+    """Here what was charged is less than what was calculated."""
+    ran = kept_for_five_minutes
+    price = cost.price_of(OPUS)
+    for_an_hour = [cost.dollars(price, use, out) for use, out in zip(ran.api.uses, ran.api.outputs, strict=True)]
+    charged = [
+        cost.dollars(price, CacheUse(read=use.read, written_5m=use.written_1h), out)
+        for use, out in zip(ran.api.uses, ran.api.outputs, strict=True)
+    ]
+    first = 0
+    for part, count in [("growing", 16), ("without a plan", 12), ("with a plan", 6), ("with a second plan", 6)]:
+        ones = slice(first, first + count)
+        line = next(line for line in ran.report.splitlines() if line.startswith(f"| {part} | {count} | "))
+        assert f"| {sum(ran.api.outputs[ones]):,} |" in line
+        assert line.endswith(f"| ${sum(for_an_hour[ones]):.2f} | ${sum(charged[ones]):.2f} |")
+        first += count
+    assert f"40 requests, ${sum(charged):.2f} at list prices" in ran.report
 
 
 # --- When something goes wrong on the way ----------------------------------------------------------------
@@ -362,6 +381,7 @@ def test_it_stops_before_it_gets_expensive(
     assert longest_reply < 0.1 * limit
     assert f"It stops by itself at ${limit:.2f}" in capsys.readouterr().out
     assert f"stopped early: RuntimeError: the limit is ${limit:.2f}" in ran.report
+    assert "may have been billed" not in ran.report  # nothing was under way
     assert ran.answer(1).endswith("Not answered: the run stopped before that.")
     assert len(ran.rows()) == len(ran.api.sent)  # what was sent is in the report
 
@@ -386,7 +406,63 @@ def test_after_an_error_there_is_still_a_report(request_number: int, when_counti
     ran = run(FailsAt(request_number, when_counting), tmp_path)
     assert not ran.passed
     assert "stopped early" in ran.report and "made up for this test" in ran.report
+    assert ("may have been billed" in ran.report) != when_counting  # counting is free
     assert len(ran.rows()) == request_number - 1
+
+
+class LosesAnAnswer(FakeApi):
+    """The connection breaks while an answer is on its way. By then the API has done the work."""
+
+    def answer(self, body: Body) -> httpx.Response:
+        reply = super().answer(body)
+        if len(self.sent) == 10:
+            raise httpx.ReadError("made up for this test")
+        return reply
+
+
+def test_a_request_with_a_lost_answer_is_not_sent_again(tmp_path: Path) -> None:
+    """It would find its own first try in the cache. That would look as if a caching rule were different."""
+    ran = run(LosesAnAnswer(), tmp_path)
+    assert not ran.passed
+    assert "no answer, network error: ReadError" in ran.report and "may have been billed" in ran.report
+    assert "tokens: " not in ran.report  # no request is off
+    assert (len(ran.api.sent), len(ran.rows())) == (10, 9)
+
+
+class RefusesTheSetting(FakeApi):
+    """An API that doesn't take what Liber adds with a plan."""
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if b"block_binding" in request.content:
+            return refused("thinking.block_binding: Extra inputs are not permitted")
+        return super().handle(request)
+
+
+def test_a_setting_that_the_api_refuses_shows_before_it_costs_money(tmp_path: Path) -> None:
+    ran = run(RefusesTheSetting(), tmp_path)
+    assert not ran.passed
+    assert "thinking.block_binding" in ran.report
+    assert ran.api.sent == []
+
+
+def test_a_folder_that_cannot_be_used_shows_before_it_costs_money(tmp_path: Path) -> None:
+    api = FakeApi()
+    (tmp_path / "results").write_text("a file, not a folder")
+    with pytest.raises(FileExistsError):
+        check(OPUS, KEY, tmp_path / "results", httpx.MockTransport(api.handle))
+    assert api.sent == []
+
+
+def test_a_report_that_cannot_be_saved_is_still_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def disk_full(path: Path, *args: Any, **kwargs: Any) -> int:
+        raise OSError(f"{path.name}: made up for this test")
+
+    monkeypatch.setattr(Path, "write_text", disk_full)
+    with pytest.raises(OSError, match="cost-check-"):
+        check(OPUS, KEY, tmp_path, httpx.MockTransport(FakeApi().handle))
+    assert "**Passed.**" in capsys.readouterr().out
 
 
 class ReadsNoPage(FakeApi):
@@ -461,18 +537,22 @@ def test_a_model_that_asks_for_several_pages_at_once_is_fine(tmp_path: Path) -> 
     assert "**No.**" in ran.answer(1) and "**No.**" in ran.answer(2)
 
 
-class Interrupted(FakeApi):
-    def answer(self, body: Body) -> httpx.Response:
-        if len(self.sent) == 4:
-            signal.raise_signal(signal.SIGINT)  # what Ctrl+C does
-        return super().answer(body)
-
-
 def test_ctrl_c_still_gives_a_report(tmp_path: Path) -> None:
-    ran = run(Interrupted(), tmp_path)
+    """While it waits for an answer, which is nearly all of the time."""
+    api = FakeApi()
+
+    async def interrupted(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/messages" and len(api.sent) == 4:
+            signal.raise_signal(signal.SIGINT)  # what Ctrl+C does
+            await asyncio.sleep(60)
+        return api.handle(request)
+
+    code = check(OPUS, KEY, tmp_path, httpx.MockTransport(interrupted))
+    (saved,) = tmp_path.glob("cost-check-*.md")
+    ran = Ran(code == 0, saved.read_text(encoding="utf-8"), api)
     assert not ran.passed
-    assert "stopped early: Ctrl+C" in ran.report
-    assert 4 <= len(ran.rows()) <= 5
+    assert "stopped early: Ctrl+C" in ran.report and "may have been billed" in ran.report
+    assert len(ran.rows()) == 4
 
 
 # --- The command ---------------------------------------------------------------------------------------------
@@ -520,8 +600,11 @@ def test_live_is_not_about_the_breaks(command: list[tuple[str, str]]) -> None:
     assert command == []
 
 
-def test_it_talks_to_the_api_and_not_to_the_owner_s_own_liber(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_it_talks_to_the_api_and_not_to_the_owner_s_own_liber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8484")
+    monkeypatch.delenv("LIBER_UPSTREAM_BASE_URL", raising=False)
     api = FailsAt(1, when_counting=False)
     run(api, tmp_path / "usual")
     assert api.hosts == {"api.anthropic.com"}
@@ -530,3 +613,4 @@ def test_it_talks_to_the_api_and_not_to_the_owner_s_own_liber(tmp_path: Path, mo
     other = FailsAt(1, when_counting=False)
     run(other, tmp_path / "gateway")
     assert other.hosts == {"gateway.invalid"}
+    assert "to gateway.invalid." in capsys.readouterr().out  # the owner sees where the key goes

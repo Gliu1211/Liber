@@ -505,6 +505,29 @@ async def test_the_http_client_sends_exact_bytes_and_retries() -> None:
     assert "test-key" not in seen[1].content.decode()
 
 
+@pytest.mark.parametrize(
+    ("answer", "tries"),
+    [(httpx.ReadError("the answer got lost"), 1), (500, 1), (504, 1), (429, 2), (529, 2)],
+)
+async def test_a_request_that_must_not_be_processed_twice(answer: int | Exception, tries: int) -> None:
+    """With `never_twice`, it's only sent again if the API says that it did nothing."""
+    seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) > 1:
+            return httpx.Response(200, json={"ok": 1})
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer, json={"error": {"message": "made up"}})
+
+    api = HttpMessagesApi("k", transport=httpx.MockTransport(handler), delays=(0,))
+    result = await api.send({}, (), never_twice=True)
+
+    assert len(seen) == tries
+    assert (result.status == 200) == (tries == 2)
+
+
 async def test_the_http_client_reports_what_it_cannot_retry_away() -> None:
     async def not_json(request: httpx.Request) -> httpx.Response:
         return httpx.Response(400, text="<html>bad gateway page</html>")
