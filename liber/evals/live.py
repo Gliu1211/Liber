@@ -437,7 +437,7 @@ def _checks(db: sqlite3.Connection, run: Run) -> list[Check]:
     )
 
 
-def _api_key() -> str:
+def api_key() -> str:
     """The owner's key. Typed in rather than put in a command, it stays out of the shell's history."""
     key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not key and sys.stdin.isatty():
@@ -451,7 +451,7 @@ def main() -> int:
     # The 5.6 models are the strictest: they reject thinking whose history changed on every account.
     parser.add_argument("--model", default="claude-sonnet-5-6")
     args = parser.parse_args()
-    key = _api_key()
+    key = api_key()
     if not key.startswith("sk-ant-"):
         print(
             "This needs an Anthropic API key (sk-ant-...), typed in or in ANTHROPIC_API_KEY. It costs about 10 cents."

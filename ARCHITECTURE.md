@@ -288,6 +288,7 @@ Results are written to `evals/results/latest.json` and compared to the committed
 - Real chats use prompt caching, so what Liber saves in dollars depends on what is read from the cache and what is saved there again. `liber/evals/cost.py` sends scripted chats through Liber's real request path to a stand-in API that keeps a cache by the documented rules (`liber/evals/prompt_cache.py`).
 - **Four ways per chat:** no compaction; the client's own; Liber with its suggestions applied after breaks; Liber with its suggestion applied past the threshold. Each with the five-minute and the one-hour cache. In both ways with Liber, the client still compacts if the chat gets that far.
 - **Claims:** always both comparisons (with no compaction and with the client's own), always with the chats where Liber costs more, never one headline number, and none at all until a paid check has compared the rules with real requests (step 2 of the ADR).
+- **The paid check** (`--live`, `liber/evals/cost_check.py`; the owner runs it): about 40 real requests, in a chat that goes on from the same point without Liber and through Liber with two plans. It passes if what the calculator says is read and saved is within 500 tokens of what the API charges for, for every request.
 - It's not a gate: CI runs its tests only.
 
 ### Tracing and diagnosis
@@ -337,6 +338,7 @@ liber/
   evals/              harness, metrics, replay
     prompt_cache.py   the provider's caching rules: what a request reads and saves (§12, ADR 0030)
     cost.py           what scripted chats cost with prompt caching, with Liber and without (§12)
+    cost_check.py     the same rules checked against the real API; the owner runs it (§12)
 tests/
   fixtures/           recorded requests/responses (scrubbed of keys)
 evals/

@@ -363,3 +363,45 @@ def test_no_token_is_lost_and_a_repeat_reads_everything_up_to_the_last_marker(
     assert first.total == again.total == sum(sizes)
     assert first.read == 0
     assert (again.read, again.uncached) == (first.written_5m, first.uncached)
+
+
+# --- Sizes that the API has counted --------------------------------------------------------------------------
+# It counts whole requests, not single blocks. So the paid check (cost_check.py) knows only how long a request
+# is up to each marker, and in all.
+
+
+def test_sizes_counted_up_to_the_markers_are_enough() -> None:
+    cache = PromptCache(count_tokens=lambda block: 0)  # the blocks' own sizes play no part here
+    system = [block("system", 0, ONE_HOUR)]
+    first = request([block("question 1", 0, FIVE_MINUTES)], system=system)
+    assert cache.send(first, at=0, counted=[3000, 3500, 3500]) == CacheUse(written_1h=3000, written_5m=500)
+    # This one has no marker where the last one ended. What was saved there is as long as it was then.
+    second = request(
+        [block("question 1", 0)],
+        [block("answer 1", 0)],
+        [block("question 2", 0, FIVE_MINUTES), block("not marked", 0)],
+        system=system,
+    )
+    assert cache.send(second, at=1, counted=[3000, 4000, 4010]) == CacheUse(read=3500, written_5m=500, uncached=10)
+
+
+def test_a_count_for_each_marker_and_one_for_all_of_it_or_none() -> None:
+    marked = request([block("question", 1000, FIVE_MINUTES)])
+    with pytest.raises(ValueError):
+        a_cache().send(marked, at=0, counted=[1000])
+
+
+@given(sizes=st.lists(st.integers(min_value=0, max_value=3000), min_size=3, max_size=30), data=st.data())
+def test_counted_sizes_give_the_same_as_the_sizes_of_the_blocks(sizes: list[int], data: st.DataObject) -> None:
+    by_block, by_count = a_cache(), PromptCache(count_tokens=lambda block: 0)
+    at = 0.0
+    for _ in range(data.draw(st.integers(min_value=2, max_value=6))):
+        # Each request holds the first `length` blocks, so they often start alike.
+        length = data.draw(st.integers(min_value=1, max_value=len(sizes)))
+        marked = sorted(data.draw(st.sets(st.integers(min_value=0, max_value=length - 1), max_size=4)))
+        for_an_hour = marked[: data.draw(st.integers(min_value=0, max_value=len(marked)))]
+        lifetimes = {n: ONE_HOUR if n in for_an_hour else FIVE_MINUTES for n in marked}
+        content = [block(f"block {n}", size, lifetimes.get(n)) for n, size in enumerate(sizes[:length])]
+        counted = [sum(sizes[: n + 1]) for n in marked] + [sum(sizes[:length])]
+        at += data.draw(st.sampled_from([1.0, 4 * MINUTE, 6 * MINUTE, 61 * MINUTE]))
+        assert by_count.send(request(content), at, counted) == by_block.send(request(content), at)

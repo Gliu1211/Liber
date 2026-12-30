@@ -4,6 +4,7 @@ docs/decisions/0030 step 1).
     uv run python -m liber.evals.cost                            # on Opus 5.6
     uv run python -m liber.evals.cost --model claude-sonnet-5-6
     uv run python -m liber.evals.cost --closed-in-breaks         # see IDLE_COMPACTS_FROM
+    uv run python -m liber.evals.cost --live                     # costs money: the check in cost_check.py
 
 Why it exists: Liber sends fewer tokens (Tier 2), but fewer tokens don't have to cost less. With prompt
 caching, nearly all of a chat is read from the cache for a fraction of the input price. A plan changes the
@@ -24,9 +25,9 @@ What the numbers are not:
   here or there moves a result by a few percent, so results that close to each other are as good as equal.
 - Complete. Claude Code also sends small requests of its own, like a recap when the user is away. They would
   cost a little more in a chat that isn't kept short.
-- Checked. The caching rules are the documented ones; step 2 of the ADR compares them with real requests.
-  Until then the report also says what adding a plan would cost if one open question goes the wrong way
-  (`if_the_setting_resets_the_cache`).
+- Checked. The caching rules are the documented ones; `--live` compares them with real requests (step 2 of the
+  ADR). Until that has passed, the report also says what adding a plan would cost if one open question goes the
+  wrong way (`if_the_setting_resets_the_cache`).
 - A comparison of the work. The model does the same in all four ways here. Whether it still finds what it
   needs is Tier 2's question. Whether it needs more requests or more reasoning after a plan isn't known, so
   the report says how much more it could reason before a saving is gone (`extra_reasoning`).
@@ -37,6 +38,7 @@ Any failure on the way (a fallback, a missing summary) ends the run: the bill wo
 import argparse
 import asyncio
 import json
+import sys
 import tempfile
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -47,7 +49,7 @@ from datetime import timedelta
 from itertools import pairwise
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 from fastapi import FastAPI
@@ -301,6 +303,16 @@ ENVIRONMENT_MESSAGE = {"role": "system", "content": [text(ENVIRONMENT, "about th
 # --- The stand-ins -----------------------------------------------------------------------------------------
 
 
+class Upstream(Protocol):
+    """Where Liber sends its requests here: the stand-in below, or the real API (cost_check.py)."""
+
+    bill: list[Charge]
+    meanwhile: Callable[[], Awaitable[None]] | None  # called while it answers
+    latest_size: int  # input tokens of the latest request that has its answer
+
+    async def handle(self, request: httpx.Request) -> httpx.Response: ...
+
+
 class StandInApi:
     """Stands in for the API. It gives the answer that the script has ready, and charges for the request."""
 
@@ -312,8 +324,8 @@ class StandInApi:
         # The script sets these before each request.
         self.what = "chat"
         self.answer: list[Block] = []
-        self.meanwhile: Callable[[], Awaitable[None]] | None = None  # called while it "answers"
-        self.latest_size = 0  # input tokens of the latest request that has its answer
+        self.meanwhile: Callable[[], Awaitable[None]] | None = None
+        self.latest_size = 0
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -369,7 +381,7 @@ class LiberBetween:
     background worker takes its turn when the stand-in API answers, so that every run is the same, and time
     passes when the script says so."""
 
-    def __init__(self, app: FastAPI, settings: Settings, http: httpx.AsyncClient, api: StandInApi) -> None:
+    def __init__(self, app: FastAPI, settings: Settings, http: httpx.AsyncClient, api: Upstream) -> None:
         worker = create_worker(settings, app.state.store, StandInSummaryModel(api.bill))
         if worker is None:
             raise RuntimeError("Liber's worker could not start")
@@ -420,7 +432,8 @@ class LiberBetween:
 
 
 @asynccontextmanager
-async def liber_between(api: StandInApi, way: Way) -> AsyncIterator[LiberBetween]:
+async def liber_between(api: Upstream, way: Way, record_bodies: bool = False) -> AsyncIterator[LiberBetween]:
+    """`record_bodies`: keep the requests' texts, which only a plan with pinned items needs."""
     # Windows can't delete a file that is still open. Better a leftover folder than a lost run.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         # model_construct takes only what's given here, and the defaults. Settings(...) would also read the
@@ -428,7 +441,7 @@ async def liber_between(api: StandInApi, way: Way) -> AsyncIterator[LiberBetween
         settings = Settings.model_construct(
             data_dir=Path(folder),
             upstream_base_url="https://api.invalid",
-            record_bodies=False,
+            record_bodies=record_bodies,
             log_level="ERROR",
             threshold_auto_apply=way.past_threshold,
         )
@@ -443,6 +456,24 @@ async def liber_between(api: StandInApi, way: Way) -> AsyncIterator[LiberBetween
 
 
 # --- The client --------------------------------------------------------------------------------------------
+
+
+def like_claude_code(
+    model: str, tools: list[Block], system: list[Block], messages: list[Message], marked: int, lifetime: int
+) -> dict[str, Any]:
+    """A request with Claude Code's three cache markers: two in the system prompt (three blocks, the first
+    one without), and one at the end of `messages[marked]`."""
+    marker = {"type": "ephemeral", "ttl": "1h"} if lifetime == ONE_HOUR else {"type": "ephemeral"}
+    *earlier, last = messages[marked]["content"]
+    with_marker = {**messages[marked], "content": [*earlier, {**last, "cache_control": marker}]}
+    return {
+        "model": model,
+        "max_tokens": 32_000,
+        "thinking": {"type": "adaptive"},
+        "tools": tools,
+        "system": [system[0], *({**block, "cache_control": marker} for block in system[1:])],
+        "messages": [*messages[:marked], with_marker, *messages[marked + 1 :]],
+    }
 
 
 class ScriptedClient:
@@ -526,20 +557,9 @@ class ScriptedClient:
         self.size = 0
 
     async def send(self, what: str, messages: list[Message], marked: int, lifetime: int, answer: list[Block]) -> None:
-        """One request with Claude Code's three markers: two in the system prompt, one at the end of
-        `messages[marked]`."""
+        """One request, with the last marker at the end of `messages[marked]`."""
         await self.time_passes(SECONDS_PER_REQUEST)
-        marker = {"type": "ephemeral", "ttl": "1h"} if lifetime == ONE_HOUR else {"type": "ephemeral"}
-        *earlier, last = messages[marked]["content"]
-        with_marker = {**messages[marked], "content": [*earlier, {**last, "cache_control": marker}]}
-        request = {
-            "model": self.model,
-            "max_tokens": 32_000,
-            "thinking": {"type": "adaptive"},
-            "tools": self.tools,
-            "system": [self.system[0], *({**block, "cache_control": marker} for block in self.system[1:])],
-            "messages": [*messages[:marked], with_marker, *messages[marked + 1 :]],
-        }
+        request = like_claude_code(self.model, self.tools, self.system, messages, marked, lifetime)
         self.api.what, self.api.answer = what, answer
         headers = {"content-type": "application/json"}
         response = await self.http.post("/v1/messages", content=encode_like_a_client(request), headers=headers)
@@ -775,18 +795,29 @@ def in_parallel(jobs: list[Job]) -> list[Played]:
         return list(pool.map(play_job, jobs))
 
 
-def main(arguments: list[str] | None = None) -> None:
+def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="What chats cost with prompt caching, with Liber and without.")
     parser.add_argument("--model", default="claude-opus-5-6", help="the chats' model (default: %(default)s)")
-    parser.add_argument(
+    one_of = parser.add_mutually_exclusive_group()
+    one_of.add_argument(
         "--closed-in-breaks",
         action="store_true",
         help="as if Claude Code were closed in every break, so that it doesn't compact there",
+    )
+    one_of.add_argument(
+        "--live",
+        action="store_true",
+        help="check the calculation with about 40 real requests instead. It needs an API key and costs money: about "
+        "$2 on Opus 5.6, $1 on Sonnet 5.6",
     )
     options = parser.parse_args(arguments)
     model = options.model
     if context_window(model) != 1_000_000 or price_for(model, DEFAULT_PRICING) is None:
         parser.error(f"{model}: only models with a known price and a context window of 1M tokens")
+    if options.live:
+        from liber.evals import cost_check  # here because it imports this module, and only this needs an API client
+
+        return cost_check.main(model)
     chats = [replace(chat, left_open=not options.closed_in_breaks) for chat in CHATS]
     kinds = [(chat, lifetime) for chat in chats for lifetime in LIFETIMES]
     played = in_parallel([(chat, lifetime, way, model) for chat, lifetime in kinds for way in WAYS])
@@ -795,7 +826,8 @@ def main(arguments: list[str] | None = None) -> None:
         in_each_way = played[n * len(WAYS) : (n + 1) * len(WAYS)]
         results.append(Result(chat, lifetime, {way.name: one for way, one in zip(WAYS, in_each_way, strict=True)}))
     print(report(results, model))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

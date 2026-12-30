@@ -382,7 +382,25 @@ The report also lists where Liber costs more. It needs no key, sends nothing, an
 It uses the built-in prices (`liber/config.py`), not your `LIBER_PRICING`.
 
 **Don't quote its numbers yet.** The caching rules come from the docs, and no real request has confirmed them
-so far. The chats are scripts, too: they show when Liber pays off, not what yours would cost.
+so far. The check below does that. The chats are scripts, too: they show when Liber pays off, not what yours
+would cost.
+
+### Checking that calculation against the real API (costs money)
+
+```bash
+uv run python -m liber.evals.cost --live
+```
+
+Sends about 40 real requests, for about $2 on Opus 5.6, or about $1 with `--model claude-sonnet-5-6`. They are
+a chat about a made-up log. From its middle it goes on twice: once without Liber, and once through Liber with
+two plans. For each request, the report has what the calculator says is read from the cache and saved in it,
+and what the API charged for. The check has passed if the two are never more than 500 tokens apart.
+
+- It needs an Anthropic API key, from `ANTHROPIC_API_KEY` or typed in when it asks. The key is only sent to the
+  API.
+- It stops by itself when it has cost $3 on Opus 5.6 ($1.50 on Sonnet 5.6), or with Ctrl+C.
+- However it ends, it saves a report in `evals/results/`, which git ignores.
+- It never runs in CI.
 
 Tests run fully offline. A fake upstream is plugged into the proxy's httpx client, plus a real
 uvicorn server on localhost for the streaming-timing tests. No API key is needed.

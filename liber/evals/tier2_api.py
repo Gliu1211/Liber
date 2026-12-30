@@ -64,13 +64,13 @@ class HttpMessagesApi:
         self.http = httpx.AsyncClient(base_url=base_url, headers=headers, timeout=600.0, transport=transport)
         self.delays = delays
 
-    async def send(self, request: dict[str, Any], betas: tuple[str, ...]) -> ApiResult:
+    async def send(self, request: dict[str, Any], betas: tuple[str, ...], path: str = "/v1/messages") -> ApiResult:
         """The API's answer; rate limits, overloads and network errors are tried again after a wait."""
         headers = {"anthropic-beta": ",".join(betas)} if betas else {}
         body = pipeline.encode_request(request)
         for delay in (*self.delays, None):
             try:
-                response = await self.http.post("/v1/messages", content=body, headers=headers)
+                response = await self.http.post(path, content=body, headers=headers)
             except httpx.TransportError as exc:
                 if delay is None:
                     return ApiResult(0, {"error": {"message": f"network error: {type(exc).__name__}"}})
