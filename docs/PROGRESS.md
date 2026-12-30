@@ -1131,3 +1131,23 @@ Template:
 - **Not verified:** that the real API takes these requests, and what a run costs. The amounts in the README are the ADR's estimate.
 - make check: all its parts pass, run side by side: format, lint, types, 1,204 tests, Tier 1 gate (baseline untouched).
 - Next step: the owner runs it and shares the report (`evals/results/cost-check-*.md`). If it passed, the two answers go into the docs, and the notes that say "don't quote these numbers yet" can go. If not, the calculator is corrected first. Step 3 of the ADR (the owner's real chats) is the owner's to start.
+
+## 2026-12-30 — ADR 0033 drafted: what Liber's summaries lose (Proposed)
+- Done, as the owner asked, after their Tier 2 run of 2026-12-30: [ADR 0033](decisions/0033-what-a-summary-must-keep.md). **Nothing is built.** It has number 0033 because 0032 is the larger quality test (pull request #55, still open).
+- What the runs show (all saved ones, read again and counted):
+  - **Summaries lose what "it" means.** The summary model sees one exchange only. After "Done, I rotated it", none of December's 21 summaries says what was rotated, and 13 guess wrong. In 14 of 42 answers, the model then corrected its own note for no reason. All 14 passed, so no score shows it.
+  - **Summaries lose figures that an answer rests on.** The pool summary lost the request rate in 19 of 42 repeats. Without notes, that decided every result.
+- A trial with 24 made-up exchanges (Haiku 5.5 as a subagent, not the worker's real call): with what was said just before and a field of its own, "it" was named in 24 of 24 summaries (12 exchanges, twice), with today's prompt in 0 of 18. The lost figures didn't show up in the trial, so what helps there isn't known yet. The exchanges, checks and answers are in `evals/results/adr-0033-trial/` on the owner's computer (git-ignored).
+- Proposed: first a check of the summary prompts for about 10 cents a run, then what "it" means, then the figures. Each is its own pull request.
+- **Found on the way (not fixed), about Tier 2's tasks:**
+  - `dead_end_debugging` no longer tests the notes. On Sonnet 5.6, the exchange that rules out the database comes back without reasoning text. So none of the 21 December repeats has a note about it (24 of 24 on Sonnet 5.5). The harness only checks that some exchange has such text.
+  - `derived_pool_load` has no upper bound. The full context gave no answer in all 21 December repeats, also with the question as reworded for ADR 0029.
+  - So neither shows what leaving out the reasoning costs.
+  - The judge's verdicts hold up. Two agents graded the 146 December answers of these two tasks without seeing them, and agreed on 145. The one exception is `dead_end_debugging` C #3 of 2026-12-30: "no wait", without a figure, passed for B and failed for C. The rubric leaves that open.
+  - `summary_has_evidence` was true for a summary that had lost the request rate, because "31 of 50" counts as evidence too. Without the markers for the result, it would match right and wrong in all 41 December cases.
+- Review: the independent reviewer and a second agent read the first draft, and a third checked their 30 findings. 29 led to a change. The worst: a cut that would have dropped the list behind "the second one"; marks that a wrong name would have passed; a last test on the wrong chat model, where it couldn't fail; and a worker that would have written only one summary for the same words after two different things. A second reading found two small gaps, both closed.
+- make check: all its parts pass, run side by side: format, lint, types, 1,202 tests (2 skipped on Windows), Tier 1 gate (baseline untouched). Only docs changed.
+- **Proposed follow-ups (owner to decide):**
+  - ADR 0033's status, and whether it comes before ADR 0032's pilot (the ADR says why it should).
+  - One line in the rubric of `dead_end_debugging`, and the markers of `derived_pool_load`. Both are small. If ADR 0032's test replaces these tasks, they aren't needed.
+- Next step: unchanged, the owner runs the paid check of ADR 0030 (step 2). ADR 0033 waits for the owner's decision.
