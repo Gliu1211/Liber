@@ -1092,3 +1092,15 @@ Template:
   - With the one-hour cache, the suggestion could say when Claude Code will compact the chat first (already proposed on 2026-12-28).
 - make check: all its parts pass, run side by side: format, lint, types, 1,152 tests, Tier 1 gate (baseline untouched).
 - Next step: step 2 of ADR 0030 (`--live`: about 40 real requests, $2 to $2.50, run by the owner), as its own PR (not started). It's the owner's to start.
+
+## 2026-12-29 — `make check` passes on Windows
+- Done, for the owner's PC, where `make check` failed and the Stop hook blocked the session: three tests compare Unix permission bits (`0o600`, `0o700`), and Windows has none. Only tests changed.
+  - `needs_unix_permissions` (`tests/helpers.py`) skips a test where there are no such bits. Two tests have it: the data folder's (`tests/test_proxy.py`) and a new one for the blob store (`tests/test_blobs.py`).
+  - The blob store's permission checks were part of two tests about other things. Now they have a test of their own, so on Windows only they are skipped.
+- On Linux, and so in CI, every permission check still runs.
+- **Found on the way (not fixed): on Windows, Liber doesn't make its data folder private itself.** `mkdir(mode=0o700)` has no effect there (checked with Python 3.11.9), so the folder gets the access list of the folder it's in.
+  - `~/.liber` is private anyway, because the user's profile folder is. On the owner's PC, only the owner, SYSTEM and administrators can open it.
+  - With `LIBER_DATA_DIR` outside the profile, it may not be. On that PC, every signed-in user can change what's in a new folder directly under `C:\`.
+- **Proposed follow-up (owner to decide):** set the access list on Windows, or say in the README that `LIBER_DATA_DIR` has to be in a private folder there.
+- make check: pass on Windows (1,151 tests, 2 skipped; Tier 1 gate passed, baseline untouched).
+- Next step: unchanged, step 2 of ADR 0030.

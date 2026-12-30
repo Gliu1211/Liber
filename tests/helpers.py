@@ -7,6 +7,7 @@ proxy's httpx client through `httpx.MockTransport`, so no request ever leaves th
 import asyncio
 import hashlib
 import json
+import os
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import uvicorn
 from fastapi import FastAPI
 
@@ -33,6 +35,11 @@ NONSTREAM_FIXTURE = FIXTURES / "message_nonstream.json"
 # Fake credentials. Tests assert these strings never reach the database or the logs.
 SECRET_API_KEY = "sk-ant-api03-SECRET-test-key-never-store-me"
 SECRET_BEARER = "Bearer SECRET-oauth-token-never-store-me"
+
+# Marks a test of Unix permission bits. Windows has none: Python reports 0o666 or 0o777 there, whatever
+# mode was asked for. ~/.liber is private on Windows because it inherits the access list of the user's
+# profile folder, which these tests can't check.
+needs_unix_permissions = pytest.mark.skipif(os.name != "posix", reason="Windows has no Unix permission bits")
 
 MESSAGES_BODY: dict[str, Any] = {
     "model": "claude-opus-5-5",

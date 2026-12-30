@@ -23,6 +23,7 @@ from tests.helpers import (
     FakeUpstream,
     chunked,
     load_json,
+    needs_unix_permissions,
     recorded,
     sse_response,
     stream_of,
@@ -504,6 +505,7 @@ async def test_a_failing_chunk_observer_never_breaks_the_stream() -> None:
     assert endings == [None]
 
 
+@needs_unix_permissions
 async def test_data_directory_is_private(app: object, settings: Settings) -> None:
     # It holds conversation bodies (§11): only the owner may read it.
     assert settings.data_dir.stat().st_mode & 0o777 == 0o700
