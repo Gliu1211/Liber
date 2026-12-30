@@ -1092,3 +1092,16 @@ Template:
   - With the one-hour cache, the suggestion could say when Claude Code will compact the chat first (already proposed on 2026-12-28).
 - make check: all its parts pass, run side by side: format, lint, types, 1,152 tests, Tier 1 gate (baseline untouched).
 - Next step: step 2 of ADR 0030 (`--live`: about 40 real requests, $2 to $2.50, run by the owner), as its own PR (not started). It's the owner's to start.
+
+## 2026-12-29 — `make check` passes on Windows
+- Done, for the owner's PC, where `make check` failed and the Stop hook blocked the session: three tests compare Unix permission bits (`0o600`, `0o700`), and Windows has none. Only tests changed.
+  - `needs_unix_permissions` (`tests/helpers.py`) skips a test where there are no such bits. Two tests have it: the data folder's (`tests/test_proxy.py`) and a new one for the blob store (`tests/test_blobs.py`).
+  - The blob store's permission checks were part of two tests about other things. Now they have a test of their own, so the rest of those two still runs on Windows.
+- On Linux, and so in CI, every permission check still runs, after the same writes as before: a new blob, a damaged one that is rewritten, and an intact one.
+- **Found on the way (not fixed): with an older Python, Liber doesn't make its data folder private on Windows.** By Python's docs, `mkdir(mode=0o700)` does that there only since 3.11.10 (on 3.12, since 3.12.4). On the owner's PC, the project uses 3.11.9, so a new folder gets the access list of the folder it's in. Checked there: 3.11.9 doesn't make it private, 3.13.12 and 3.14.3 do, and none of them changes a folder that already exists.
+  - `~/.liber` is private anyway, because the user's profile folder is. On that PC, only the owner, SYSTEM and administrators can open it.
+  - With `LIBER_DATA_DIR` outside the profile, it may not be. On that PC, every signed-in user can change what's in a new folder directly under `C:\`.
+- **Proposed follow-up (owner to decide):** use a newer 3.11 on Windows (uv has 3.11.18), and say in the README's Privacy section that a data folder made before that is only as private as the folder it's in.
+- Review: independent reviewer run, and a second agent checked the claims. No must-fix. Fixed: this entry first said that the mode has no effect on Windows with any Python, and the moved checks ran after one write only.
+- make check: all its parts pass on Windows, run side by side: format, lint, types, 1,151 tests (2 skipped), Tier 1 gate (baseline untouched).
+- Next step: unchanged, step 2 of ADR 0030.

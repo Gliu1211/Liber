@@ -17,10 +17,10 @@ from liber.model.items import Kind, Operation, OperationKind
 from liber.plan import versions
 from liber.session import chain
 from liber.session.store import Store
-from tests.helpers import FIXTURES, recorded
+from tests.helpers import FIXTURES, needs_unix_permissions, recorded
 
 
-def test_blobs_are_stored_by_hash_once_and_readable_only_by_the_owner(tmp_path: Path) -> None:
+def test_blobs_are_stored_by_hash_once(tmp_path: Path) -> None:
     blobs = BlobStore(tmp_path / "blobs")
     data = b'{"text":"a long build log","type":"text"}'
     digest = hashlib.sha256(data).hexdigest()
@@ -30,9 +30,23 @@ def test_blobs_are_stored_by_hash_once_and_readable_only_by_the_owner(tmp_path: 
 
     assert path == again == tmp_path / "blobs" / digest[:2] / digest
     assert blobs.get(digest) == data
+    assert [p.name for p in path.parent.iterdir()] == [digest]  # no temporary files left behind
+
+
+@needs_unix_permissions
+def test_blobs_are_readable_only_by_the_owner(tmp_path: Path) -> None:
+    blobs = BlobStore(tmp_path / "blobs")
+    data = b"the original"
+    digest = hashlib.sha256(data).hexdigest()
+
+    path = blobs.put(digest, data)
+    path.write_bytes(b"bit rot")
+    blobs.put(digest, data)  # rewrites the damaged blob
+    blobs.put(digest, data)  # finds it intact
+
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-    assert [p.name for p in path.parent.iterdir()] == [digest]  # no temporary files left behind
+    assert stat.S_IMODE(blobs.root.stat().st_mode) == 0o700  # the store's root too
 
 
 def test_a_blob_must_match_its_hash_and_names_cannot_escape_the_store(tmp_path: Path) -> None:
@@ -131,4 +145,3 @@ def test_a_damaged_blob_reads_as_missing_and_is_rewritten(tmp_path: Path) -> Non
 
     assert blobs.get(digest) is None
     assert blobs.put(digest, data) == path and blobs.get(digest) == data
-    assert stat.S_IMODE((tmp_path / "blobs").stat().st_mode) == 0o700  # the store's root too
