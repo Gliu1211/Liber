@@ -1174,8 +1174,9 @@ Template:
 - make check: all its parts pass, run side by side: format, lint, types, 1,209 tests, Tier 1 gate (baseline untouched).
 - Next step: step 2 of ADR 0032 (templates for the test chats: the format, the checks, the first two), as its own PR. It's the owner's to start. Still open for the owner: the run of the paid check (ADR 0030, step 2), and the decisions on ADR 0026 and ADR 0033 (its own pull request).
 
-## 2026-12-30 — ADR 0033 drafted: what Liber's summaries lose (Proposed)
-- Done, as the owner asked, after their Tier 2 run of 2026-12-30: [ADR 0033](decisions/0033-what-a-summary-must-keep.md). **Nothing is built.** It has number 0033 because 0032 is the larger quality test (pull request #55, still open).
+## 2026-12-30 — ADR 0033: what Liber's summaries lose
+- Done, as the owner asked, after their Tier 2 run of 2026-12-30: [ADR 0033](decisions/0033-what-a-summary-must-keep.md). **Nothing is built.**
+- **Owner decision (2026-12-31): ADR 0033 accepted** as written.
 - What the runs show (all saved ones, read again and counted):
   - **Summaries lose what "it" means.** The summary model sees one exchange only. After "Done, I rotated it", none of December's 21 summaries says what was rotated, and 13 guess wrong. In 14 of 42 answers, the model then corrected its own note for no reason. All 14 passed, so no score shows it.
   - **Summaries lose figures that an answer rests on.** The pool summary lost the request rate in 19 of 42 repeats. Without notes, that decided every result.
@@ -1190,6 +1191,5 @@ Template:
 - Review: the independent reviewer and a second agent read the first draft, and a third checked their 30 findings. 29 led to a change. The worst: a cut that would have dropped the list behind "the second one"; marks that a wrong name would have passed; a last test on the wrong chat model, where it couldn't fail; and a worker that would have written only one summary for the same words after two different things. A second reading found two small gaps, both closed.
 - make check: all its parts pass, run side by side: format, lint, types, 1,202 tests (2 skipped on Windows), Tier 1 gate (baseline untouched). Only docs changed.
 - **Proposed follow-ups (owner to decide):**
-  - ADR 0033's status, and whether it comes before ADR 0032's pilot (the ADR says why it should).
-  - One line in the rubric of `dead_end_debugging`, and the markers of `derived_pool_load`. Both are small. If ADR 0032's test replaces these tasks, they aren't needed.
-- Next step: unchanged, the owner runs the paid check of ADR 0030 (step 2). ADR 0033 waits for the owner's decision.
+  - One line in the rubric of `dead_end_debugging`, and the markers of `derived_pool_load`. Both are small.
+- Next step: step 1 of ADR 0033 (the check of the summary prompts), as its own PR (not started). It's the owner's to start, and steps 1 to 3 come before ADR 0032's pilot. Still open for the owner: the run of the paid check (ADR 0030, step 2), and the decision on ADR 0026.

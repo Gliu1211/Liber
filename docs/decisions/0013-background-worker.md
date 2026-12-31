@@ -1,6 +1,7 @@
 # 0013 — Background worker: per-exchange counts and summaries, quoted data, carry-forward notes
 
-- Status: Accepted (owner, 2026-11-07)
+- Status: Accepted (owner, 2026-11-07); decisions 1, 4 and 6 change when
+  [ADR 0033](0033-what-a-summary-must-keep.md) is built (what a summary is made from, and stored under)
 - Date: 2026-11-06
 
 ## Context

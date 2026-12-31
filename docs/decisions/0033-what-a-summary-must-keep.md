@@ -1,6 +1,6 @@
 # 0033 — Summaries say what "it" means, and keep the figures behind an answer
 
-- Status: Proposed
+- Status: Accepted (owner, 2026-12-31)
 - Date: 2026-12-30
 
 ## Context
@@ -74,7 +74,7 @@ For the figures:
    then held a result that nobody had said, so the prompt would have to rule that out.
 8. **Allow longer summaries.** There was room already.
 9. **Turn notes on by default.** That helps only where the reasoning comes as text. Whether notes are worth their
-   price is a question for ADR 0032 (Proposed, in pull request #55).
+   price is a question for [ADR 0032](0032-a-larger-quality-test.md).
 
 ## Decision
 Options 2 and 6, and 7 if the check below shows that it's needed.
@@ -162,8 +162,8 @@ As in the last row of the trial. What is new since then is in [brackets], and wa
 - `model/items.py` and `session/store.py`: `refers_to`, a nullable column in `exchange_summaries`. `plan/apply.py`: the
   text of a frozen block.
 - `evals/summaries.py`: the check. `worker/client.py`, only if the summary model has to reason first.
-- If accepted: ARCHITECTURE.md D10, §7 ("summaries are never recomputed for identical content"), §12 and §13, and notes
-  in ADR 0013 (decisions 1, 4 and 6).
+- With the steps: ARCHITECTURE.md D10, §7 ("summaries are never recomputed for identical content"), §12 and §13, and
+  notes in ADR 0013 (decisions 1, 4 and 6).
 
 **Tests** (offline): nothing before the first exchange; a text that tries to close the tag; a reminder on its own and
 one next to a tool result; each kind of cut, marked; the same exchange after two different ones in one chat gets two
@@ -193,5 +193,5 @@ the same with notes on and off (ADR 0004 A5); purge under both keys.
 - That the new wording for figures helps, in summaries or in notes.
 - How often "it" is lost in real chats. The runs have one such exchange.
 
-**For the owner to decide:** this design, or only option 1 for now. Option 1 needs no new key, field or column, but every
-chat is summarized once more for it, too.
+**Owner decision (2026-12-31):** this design. The choice was between it and option 1 alone, which needs no new key, field
+or column, but loses the name. Every chat is summarized once more for that one, too.

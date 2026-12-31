@@ -86,6 +86,7 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 ### D10 — Summaries and topics via a cheap model in the background worker · Provisional
 - Summarizer and topic labeler use a small, cheap model (configurable). They run **ahead of time**, so the request path never waits on an LLM.
 - v1 topic map = LLM labels per item batch. Embedding clustering is a later option.
+- **Accepted, not built yet** ([ADR 0033](docs/decisions/0033-what-a-summary-must-keep.md)): a summary says what words like "it" stand for, from what was said just before its exchange, and keeps the figures behind an answer. A check of the summary prompts comes first.
 
 ### D11 — Dashboard: FastAPI + Jinja + HTMX · Provisional
 - Keeps the whole project in Python with minimal frontend tooling. A richer topic-map visualization can be added later.
