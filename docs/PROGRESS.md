@@ -1149,3 +1149,27 @@ Template:
   - Long exchanges, the larger one: summarize them in parts. It needs an ADR of its own.
   - The run of 2026-12-28 isn't in `evals/history/`; the owner has the files.
 - Next step: step 1 of ADR 0032 (the three missing reliability tests), as its own PR (not started). It's the owner's to start. Still open: the owner's run of the paid check (ADR 0030, step 2) and the decision on ADR 0026.
+
+## 2026-12-31 — The three missing reliability tests (ADR 0032, step 1)
+- Done, as the owner asked: the three cases that ADR 0032 found without a test have one now, in `tests/test_reliability.py` (new, 5 test cases, about 2 seconds). Liber already did the right thing in all three, so **nothing in `liber/` changed**.
+  - **A call of the worker that times out.** The worker's real calls go to a server on the same machine that takes them and never answers. After the time limit, a call counts as an outage: it's worth another try, and it was sent only once. While a call waits, the chat goes on unchanged, and Liber stops without waiting for the answer.
+  - **Five compactions in a row.** After each one, every exchange is there once, in full or as a block with its own summary. The client's setup is there once (reminders and system messages), and so is the reasoning written since the compaction. A compaction only adds: everything up to the end of the summary before it stays the same, byte for byte.
+  - **A restart.** The same chat runs twice, once with a restart before each of its 12 steps, and the API gets the same requests, headers included. On the way, a plan waits, takes effect, gets no answer, is rejected and is undone, and one restart falls in the middle of a tool loop. Liber either stops properly or is just gone, as if it had been killed.
+- How it was checked, all offline:
+  - Liber was broken on purpose in 23 ways, one at a time, in copies of the project. The new tests catch all 23. The 1,204 existing tests miss 12 of them. Two examples: only the newest four summaries are sent, and after a restart Liber no longer knows which reasoning is out of date.
+  - The same chat through the real program. `liber serve` was killed (SIGKILL) before each step, and in another run during each of the 11 requests, after the API had it and before the client got the answer. The API got the same requests in both, also when the client sent a cut-off request again.
+  - Also on Python 3.11.9 (the owner's version, but on Linux) and 3.13, and twelve times at once on a busy computer.
+- Review: independent reviewer run, twice. It broke Liber in more ways, and the first version of the tests missed some of them. Fixed:
+  - If Liber hung forever while stopping, the test passed. `asyncio.timeout` cancels, and `running()` in `worker/run.py` ignores being cancelled while it waits for the worker, so the time limit's error got lost. The test now asks the limit itself (`expired()`).
+  - Empty summaries passed, and so did a summary that is there twice. So did a restart that loses the beta header, because only the bodies were compared. The setup in the user's messages wasn't checked.
+  - The known exception below was described too narrowly.
+  - Not done: a tighter limit than 10 seconds for "doesn't wait" (the call itself could take 60), because a slow computer would then fail for no reason.
+- Found on the way, and fine as it is: a kill right after an answer can lose Liber's record of that request (its tokens, and the saved copy of the request and the reply). Liber writes it in the background, so that no request waits for it. With automatic plans off (the default), nothing that's sent for the chat depends on it; with them on, the next plan can come a request later. The dashboard, and another chat that consults this one, miss that turn until the next one.
+- **Not covered:**
+  - The one known exception: during a tool loop, another branch of the chat changes what is in effect (a version takes effect there, or the API accepts or rejects one), and Liber restarts before the loop ends (ADR 0027).
+  - What only a new process changes, because the tests restart Liber within the same one. The check with the real program covers that, but it isn't part of the suite.
+  - A power cut, which can cost the database its last few writes (ADR 0003).
+  - Not run on Windows yet.
+- `tests/test_going_back.py`: `proxied` can take a model for the worker, `Chat.make_plan` makes a plan without applying it, and `Sent` also keeps the headers.
+- make check: all its parts pass, run side by side: format, lint, types, 1,209 tests, Tier 1 gate (baseline untouched).
+- Next step: step 2 of ADR 0032 (templates for the test chats: the format, the checks, the first two), as its own PR. It's the owner's to start. Still open for the owner: the run of the paid check (ADR 0030, step 2), and the decisions on ADR 0026 and ADR 0033 (its own pull request).
