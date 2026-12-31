@@ -29,6 +29,7 @@ from liber.plan import commands, suggest, trial, versions
 from liber.plan.policy import Candidate, PlanPolicy, RecentTurns
 from liber.plan.versions import PlanError
 from liber.session.store import Store, StoreBusy
+from liber.worker.client import ModelClient
 from liber.worker.run import Worker
 from tests.helpers import FakeModel, FakeUpstream, recorded, summarize_now
 
@@ -99,6 +100,7 @@ class Sent:
 
     raw: bytes
     body: dict[str, Any]
+    headers: dict[str, str]
     status: int
 
 
@@ -114,6 +116,7 @@ class Chat:
         self.settings: dict[str, Any] = {}  # request fields besides the messages
         self.rule = ACCEPT
         self.reply = AN_ANSWER  # what follows the reasoning
+        self.model = FakeModel()  # writes the summaries for `make_plan`
         self.asked: list[bytes] = []  # each request as the client sent it
         self.sent: list[Sent] = []
 
@@ -122,7 +125,7 @@ class Chat:
         status = await self.rule(body)
         if status == 200 and misplaced_reasoning(body):
             status = 400
-        self.sent.append(Sent(request.content, body, status))
+        self.sent.append(Sent(request.content, body, dict(request.headers), status))
         if status != 200:
             error = {"type": "invalid_request_error" if status == 400 else "api_error", "message": API_SAID}
             return httpx.Response(status, headers={"x-should-retry": "false"}, json={"type": "error", "error": error})
@@ -157,10 +160,14 @@ class Chat:
         reply never becomes part of the chat."""
         return await self.ask([*self.messages, user(RECAP)])
 
-    async def plan(self, through: int) -> None:
-        """`liber plan create --summarize-through`, once the worker has written the summaries, and `apply`."""
-        await summarize_now(self.store, self.session, parse(request([*self.messages, user("next")])))
+    async def make_plan(self, through: int) -> None:
+        """`liber plan create --summarize-through`, once the worker has written the summaries."""
+        await summarize_now(self.store, self.session, parse(request([*self.messages, user("next")])), model=self.model)
         await commands.create(self.store, self.session, summarize_through=through)
+
+    async def plan(self, through: int) -> None:
+        """The same, and `liber plan apply`."""
+        await self.make_plan(through)
         await commands.apply(self.store, self.session)
 
     async def state(self) -> versions.PlanState:
@@ -206,10 +213,10 @@ def request(messages: Messages) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def proxied(data_dir: Path) -> AsyncIterator[Chat]:
-    """Liber on this data directory, and an empty chat through it."""
+async def proxied(data_dir: Path, model_client: ModelClient | None = None) -> AsyncIterator[Chat]:
+    """Liber on this data directory, and an empty chat through it. No worker without a `model_client`."""
     api = FakeUpstream()
-    app = create_app(Settings(data_dir=data_dir, upstream_base_url="https://api.test"), api.transport)
+    app = create_app(Settings(data_dir=data_dir, upstream_base_url="https://api.test"), api.transport, model_client)
     transport = httpx.ASGITransport(app=app)
     async with (
         app.router.lifespan_context(app),
