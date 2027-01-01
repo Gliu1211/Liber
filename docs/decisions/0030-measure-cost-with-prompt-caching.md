@@ -124,3 +124,73 @@ long paid runs, which would be a separate decision.
 - Later, the calculator can say when a suggested plan is worth it. Today's minimum is 10,000 tokens saved per
   request. On Opus 5.6, if 22,000 tokens stay, that takes about 50 requests to pay off with a five-minute
   cache, and about 85 with a one-hour one.
+
+## Step 2: the result (2026-12-31)
+The owner ran the check on Opus 5.6, and **it passed.** For each of the 40 requests, the calculator was right about
+what is read from the cache and what is saved in it, within 68 tokens; 500 were allowed. The run cost $1.54. So nothing
+had to be corrected, and the calculator's results may be quoted, by the rules above and always with the model.
+
+**The two questions:**
+1. *Does the setting that Liber adds with a plan make the system prompt and the tools be written again?* **Not on Opus
+   5.6.** The first request with a plan read them from the cache (9,447 tokens). For other models this is still open:
+   by the docs, changed thinking settings can do that, depending on the model, and this one isn't mentioned.
+2. *Does a second plan still read the first one's frozen block from the cache?* **No.** Its first request also read 9,447
+   tokens; with the block it would have been 19,669. So the block's 10,154 tokens were saved again, for $0.08. That's
+   what the docs say: the cache has an entry only where a marker was, and none ends there. A minor compaction (D6)
+   therefore costs as much as a major one that leaves the same size. The results below count that already. What
+   `liber plan show` and the dashboard say about a further summary doesn't: it's too low.
+
+**Not covered by the check:**
+- entries that expire, markers for five minutes, how far back a marker looks, the shortest text that is saved, and
+  that each model has a cache of its own;
+- the client's own compaction (Claude Code asks for five minutes there, in a one-hour chat too);
+- reasoning: the model didn't reason in this run.
+
+So it says nothing about results with the five-minute cache, after a break or on another model, or about what the
+client's own compaction costs.
+
+**What the calculator says,** for Opus 5.6 and the list prices of 2026-12-28. In brackets: compared with no
+compaction / with the client's own. "Past the threshold" means with `LIBER_THRESHOLD_AUTO_APPLY`, which is off by
+default.
+
+With the one-hour cache (Claude Code with a subscription, where nobody pays per token: see "What counts as cost"):
+
+| Chat | No compaction | The client's own | Liber, after breaks | Liber, past the threshold |
+| --- | ---: | ---: | ---: | ---: |
+| short | $2.36 | $2.36 | $2.37 (+0.3% / +0.3%) | $2.37 (+0.3% / +0.3%) |
+| long, no breaks | $26.75 | $19.69 | $19.74 (-26% / +0.2%) | $16.63 (-38% / -16%) |
+| a working day | $28.96 | $18.66 | $18.71 (-35% / +0.3%) | $17.82 (-38% / -5%) |
+| several long days | $73.79 | $29.95 | $30.03 (-59% / +0.3%) | $31.73 (-57% / +6%) |
+| several short days | $33.37 | $21.57 | $19.81 (-41% / -8%) | $20.18 (-40% / -6%) |
+| few tool calls | $3.96 | $3.96 | $3.98 (+0.4% / +0.4%) | $3.98 (+0.4% / +0.4%) |
+
+With the five-minute cache (Claude Code with an API key):
+
+| Chat | No compaction | The client's own | Liber, after breaks | Liber, past the threshold |
+| --- | ---: | ---: | ---: | ---: |
+| short | $1.99 | $1.99 | $2.00 (+0.4% / +0.4%) | $2.00 (+0.4% / +0.4%) |
+| long, no breaks | $25.18 | $18.09 | $18.14 (-28% / +0.3%) | $14.75 (-41% / -18%) |
+| a working day | $40.13 | $28.48 | $18.25 (-55% / -36%) | $21.37 (-47% / -25%) |
+| several long days | $67.29 | $34.80 | $35.12 (-48% / +0.9%) | $27.39 (-59% / -21%) |
+| several short days | $29.26 | $20.65 | $20.34 (-30% / -1%) | $16.93 (-42% / -18%) |
+| few tool calls | $5.72 | $5.72 | $5.11 (-11% / -11%) | $5.73 (+0.3% / +0.3%) |
+
+The chats have 60 turns with 5 tool calls each, except: "short" has 10 turns, "several long days" 100, and "few tool
+calls" has none. The system prompt and the tools take 40,000 tokens. "A working day" has ten breaks of 10 minutes and one
+of 70, "several long days" and "several short days" have three of 14 hours, and "few tool calls" has five of 10 minutes.
+Claude Code is left open in the breaks. So with the one-hour cache, it compacts a chat of 200,000 tokens or more by
+itself in a break of an hour or longer.
+- **Against no compaction,** Liber costs 26% to 59% less in the four long chats with tool calls. In 4 of these 16
+  results no plan took effect, and what is saved is the client's own compaction. In 2 more, both compacted. In the
+  chat without tool calls, it's between 11% less and 0.4% more, and in the short one up to 0.4% more.
+- **Against the client's own,** it's between 36% less and 6% more. With the one-hour cache, if plans wait for a break,
+  it costs about the same in five of the six chats, because no plan takes effect there.
+- **If Claude Code is closed in the breaks** (`--closed-in-breaks`), the 6% more is 20% less.
+- **Applying a suggestion at the next turn by hand isn't in the tables.** Done only once the chat is past the threshold,
+  it costs the same as auto-apply. Done for every suggestion, it can cost more than these ranges say: with the one-hour
+  cache, up to 17% more than no compaction ("few tool calls") and up to 22% more than the client's own ("several long
+  days"). (Tried in these chats with a throwaway script.)
+- These are scripts, not real chats, and the client's summary has an assumed size. Results a few percent apart are as
+  good as equal. `uv run python -m liber.evals.cost` lists everything that is assumed, and where Liber costs more.
+
+**Still open:** question 3, and step 3.

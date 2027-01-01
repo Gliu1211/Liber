@@ -6,8 +6,9 @@
 The owner runs it. It uses ANTHROPIC_API_KEY, or asks for the key. It never runs in CI.
 
 Why it exists: the calculator (cost.py) knows the caching rules from the API's docs, and those leave two
-questions open about exactly the requests that Liber changes (`answers`). Real requests show both. No result
-of the calculator may be published before this has passed.
+questions open about exactly the requests that Liber changes (`answers`). Real requests show both. It passed on
+Opus 5.6 on 2026-12-31, and docs/decisions/0030 has the result. Run it again if the API's caching rules change:
+then no result of the calculator may be published before it has passed again.
 
 What it does:
 1. A chat about a made-up log grows to about 60,000 tokens. It goes through Liber, which has nothing to change

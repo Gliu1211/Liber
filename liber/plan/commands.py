@@ -420,8 +420,8 @@ def refuse_unless_smaller(
 ) -> None:
     """Refuse a version whose requests wouldn't be smaller than what is sent now (owner, 2026-11-06).
 
-    Every compaction costs something once: the prompt cache restarts from the edit and older
-    reasoning is dropped (ADR 0012). One that doesn't shrink the request pays that and gains
+    Every compaction costs something once: the prompt cache restarts and older reasoning is
+    dropped (ADR 0012). One that doesn't shrink the request pays that and gains
     nothing, e.g. a summary longer than the short exchanges it replaces, or a pointer note bigger
     than the item it offloads. Uses the same estimate `liber plan show` prints, so the numbers
     in the refusal match what show would say. Thinking isn't counted on either side (plan/cost.py):

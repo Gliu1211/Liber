@@ -27,7 +27,12 @@ own markers ask for five minutes. They say it only the other way round.
 
 Left out, because the scripted chats don't do it: settings that make the cache miss when they change
 (thinking, effort, tool choice, fast mode), automatic caching (an error here), and requests that overlap.
-Whether the setting that Liber adds with a plan is one of them is ADR 0030's open question 1 (see cost.py).
+Liber adds a setting with a plan (`thinking.block_binding`). On Opus 5.6 it doesn't make the tools and the
+system prompt be saved again; other models weren't checked.
+
+Compared with 40 real requests to Opus 5.6 on 2026-12-31 (cost_check.py): what they read and saved was never
+more than 68 tokens away from what this class says. Not covered by that: entries that expire, markers for five
+minutes, how far back a marker looks, the shortest start that is saved, and that each model has its own cache.
 """
 
 import hashlib

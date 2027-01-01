@@ -6,11 +6,12 @@ order they take effect:
     summarize  a range of whole exchanges from the start of the live region becomes a frozen
                block: a labelled text block placed at the front of the first live user
                message (D8). Each further summary appends a block (D5), so everything before
-               it keeps its exact bytes and the provider's prefix cache still hits. Items the
-               user pinned are copied into the block as they were (docs/decisions/0016). The
-               client's setup in the range (CLAUDE.md, its system messages) is kept in its own
-               role: reminders in front of the block, system text in one system message right
-               after that first live user message (docs/decisions/0025).
+               it keeps its exact bytes. (The API's cache saves the earlier blocks again all
+               the same, because no cache marker ends there: D8.) Items the user pinned are
+               copied into the block as they were (docs/decisions/0016). The client's setup
+               in the range (CLAUDE.md, its system messages) is kept in its own role:
+               reminders in front of the block, system text in one system message right after
+               that first live user message (docs/decisions/0025).
     delete     removes items; a tool call takes its result with it and vice versa, and a
                message left empty takes its whole exchange with it.
     offload    replaces an item's content with a pointer note; a tool_result keeps its block

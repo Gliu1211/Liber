@@ -57,7 +57,7 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 - Edits are applied **in batches at break points**, never automatically on every request (§6).
 
 ### D6 — Minor vs major compaction · Decided
-- **Minor:** frequent, cheap; appends a new frozen block at the frozen/live boundary.
+- **Minor:** frequent, cheap; appends a new frozen block at the frozen/live boundary. (In dollars, it costs as much as a major one that leaves the same size: see D8.)
 - **Major:** rare, expensive; rebuilds the whole rendered context (merge small frozen blocks, re-summarize). Triggered by user edits to early content or by idle time (cache already expired).
 - Analogy: minor/major GC, or LSM-tree compaction.
 
@@ -70,7 +70,7 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 ### D8 — Frozen-block rendering: prepend into the first live user message · Provisional
 - Frozen blocks are rendered as leading text blocks of the **first user message of the live region**:
   `messages[0] = user: [frozen_1, frozen_2, …, frozen_k, <original first live user content>]`
-- This keeps strict user/assistant alternation without inventing synthetic assistant messages, and appending `frozen_{k+1}` leaves the system prompt and `frozen_1…k` byte-identical (cache still hits up to there).
+- This keeps strict user/assistant alternation without inventing synthetic assistant messages, and appending `frozen_{k+1}` leaves the system prompt and `frozen_1…k` byte-identical. The provider's cache still hits only up to the system prompt: it has an entry only where a marker was, and none ends at the frozen blocks. So a further summary saves them again (checked with real requests, [ADR 0030](docs/decisions/0030-measure-cost-with-prompt-caching.md)).
 - **The client's setup stays, in its own role** ([ADR 0025](docs/decisions/0025-keep-client-setup-through-a-summary.md)). Claude Code puts CLAUDE.md, its environment, skills and tool names inside `messages`, where a chat's first summary would replace them. Each summary's kept reminders (`R`) go right before its frozen block (`F`), and the kept system messages become one system message after the first live user message, joined with that turn's own if it has one:
   ```
   messages[0]  user    [R1, F1, R2, F2, …, <original first live user content>]
@@ -168,7 +168,7 @@ The rendered request must satisfy the Messages API rules. At minimum:
 - No empty messages or empty content.
 - **Never modify thinking / redacted_thinking blocks**, and never edit the in-flight tool loop (the latest assistant turn with tool calls plus its results; it starts after the system messages sent with the user message that opened the turn, which kept setup may join, ADR 0025). The one exception: once a plan version has taken effect in a session, the thinking blocks produced before that point are stale and are left out as a whole leading run, oldest first (ADR 0012). The validator checks that the thinking sent is exactly the tail of the client's.
 - **Preserved thinking (ADR 0004):** on current models a thinking block is only valid if everything before it is unchanged. Any request Liber edits must carry the `thinking-binding-controls-2026-08-01` beta and `thinking.block_binding.prefix_mismatch_behavior: "drop_block"` (merged into the client's headers and `thinking` fields), unless ADR 0004 A3 says to strip or skip instead. Otherwise forward the original.
-- Preserve the client's `cache_control` markers where their target still exists; drop markers on content that was removed; never exceed the API's maximum number of breakpoints; add one breakpoint at the end of the frozen region when there is room. *(Verify the current breakpoint limit.)*
+- Preserve the client's `cache_control` markers where their target still exists; drop markers on content that was removed; never exceed the API's maximum number of breakpoints; add one breakpoint at the end of the frozen region when there is room (not built: the owner decided against it, [ADR 0009](docs/decisions/0009-edit-plans-session-4a.md); D8 says what that costs). *(Verify the current breakpoint limit.)*
 
 Compaction boundaries:
 - A summarize range always covers **whole exchanges**: it starts at the beginning of the live region and ends just before a user message that starts a new exchange (one with no `tool_result` blocks).
@@ -203,7 +203,7 @@ Optional v1 auto-rules (off by default, deterministic, no LLM): e.g. "offload to
 
 ## 7. Caching (two layers)
 
-1. **Provider prefix cache** — not controlled by Liber; designed around via D5/D6 and §6. Every request logs cache reads vs writes from `usage`, so cost claims are measured, not estimated.
+1. **Provider prefix cache** — not controlled by Liber; designed around via D5/D6 and §6. Every request logs cache reads vs writes from `usage`, so what a request cost is measured, not estimated. What a whole chat would cost is calculated (§12).
 2. **Liber's content-addressed cache** — fully controlled: `content_hash → {tokens, summary, topic, blob path}`. Hashes never change, so entries are reusable across sessions; LRU eviction for in-memory layers; summaries are never recomputed for identical content.
 
 ---
@@ -288,7 +288,7 @@ Results are written to `evals/results/latest.json` and compared to the committed
 ### Cost with prompt caching (calculated, free; [ADR 0030](docs/decisions/0030-measure-cost-with-prompt-caching.md))
 - Real chats use prompt caching, so what Liber saves in dollars depends on what is read from the cache and what is saved there again. `liber/evals/cost.py` sends scripted chats through Liber's real request path to a stand-in API that keeps a cache by the documented rules (`liber/evals/prompt_cache.py`).
 - **Four ways per chat:** no compaction; the client's own; Liber with its suggestions applied after breaks; Liber with its suggestion applied past the threshold. Each with the five-minute and the one-hour cache. In both ways with Liber, the client still compacts if the chat gets that far.
-- **Claims:** always both comparisons (with no compaction and with the client's own), always with the chats where Liber costs more, never one headline number, and none at all until a paid check has compared the rules with real requests (step 2 of the ADR).
+- **Claims:** always both comparisons (with no compaction and with the client's own), always with the chats where Liber costs more, with the model, the cache and the date of the prices, and never one headline number. The ADR has the results for Opus 5.6. The paid check below passed on 2026-12-31. That was one chat on Opus 5.6 with the one-hour cache, without breaks and without the client's own compaction; it covers nothing else.
 - **The paid check** (`--live`, `liber/evals/cost_check.py`; the owner runs it): about 40 real requests, in a chat that goes on from the same point without Liber and through Liber with two plans. It passes if what the calculator says is read and saved is within 500 tokens of what the API charges for, for every request.
 - It's not a gate: CI runs its tests only.
 

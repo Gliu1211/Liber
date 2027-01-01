@@ -6,6 +6,8 @@ Before a compaction is applied, the user sees (`liber plan show`, the dashboard)
 - tokens reprocessed once: written to the prompt cache again because the history changed
   before them. A minor compaction (only appends after the frozen/live boundary) reprocesses from
   the old frozen boundary on; a major one (anything else) everything after the system prompt.
+  For a further summary that's too little: the API writes the earlier frozen blocks again, too
+  (D8; checked with real requests, docs/decisions/0030). Not fixed yet: see docs/PROGRESS.md.
   Priced for the cache the chat uses: writing to the 1-hour one costs more than to the 5-minute one
   (docs/decisions/0031);
 - the one-time cost of that, the saving per turn (fewer tokens read from the cache on every
@@ -149,8 +151,9 @@ def estimate(
     thinking = {i.id for i in items if i.kind == "thinking"}
     tokens_now = rendered_tokens(items, applied, thinking)
     tokens_after = rendered_tokens(items, pending, thinking)
-    # Kept reminders sit between the frozen blocks, so a minor compaction leaves them cached too. Kept
-    # system text comes after the first live user message, so it's written again (docs/decisions/0025).
+    # Kept reminders sit between the frozen blocks, so a minor compaction counts both as still cached. (After a
+    # further summary they aren't: see the module's docstring.) Kept system text comes after the first live user
+    # message, so it's written again (docs/decisions/0025).
     reminders = kept_setup_ids(applied)
     still_cached = frozen_tokens(applied) + sum(i.tokens for i in items if i.id in reminders and i.role == "user")
     reprocessed = tokens_after - still_cached if minor else tokens_after

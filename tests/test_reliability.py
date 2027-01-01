@@ -162,7 +162,7 @@ async def test_five_compactions_in_a_row_lose_nothing_and_only_add_to_the_end(tm
             assert [raw.count(instruction(n)) for n in range(1, newest + 1)] == [1] * newest
             # So does the reasoning since the compaction, and it still fits what comes before it.
             assert reasoning(sent.body["messages"]) == 1 and nothing_misplaced(chat) and sent.status == 200
-            # Up to the end of the last block, not one byte changes: the prompt cache still has all that (D5).
+            # Up to the end of the last block, not one byte changes (D5).
             assert raw.startswith(up_to_the_newest_block)
             up_to_the_newest_block = raw[: raw.rindex("</liber:summary>")]
 

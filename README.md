@@ -388,9 +388,14 @@ The report also lists where Liber costs more. It needs no key, sends nothing, an
 
 It uses the built-in prices (`liber/config.py`), not your `LIBER_PRICING`.
 
-**Don't quote its numbers yet.** The caching rules come from the docs, and no real request has confirmed them
-so far. The check below does that. The chats are scripts, too: they show when Liber pays off, not what yours
-would cost.
+**If you quote a number,** say that it's a scripted chat, which chat, which model and which cache it's for. Give both
+comparisons (with no compaction and with the client's own) and the date of the prices, say where Liber costs more, and
+never give one number alone. [ADR 0030](docs/decisions/0030-measure-cost-with-prompt-caching.md) has the results for
+Opus 5.6. Two limits:
+- **What is checked:** the caching rules passed the check below. That was one chat on Opus 5.6 with the one-hour
+  cache, without breaks and without Claude Code's own compaction. It covers nothing else.
+- **What the numbers are:** the chats are scripts. They show when Liber pays off, not what yours would cost. And with
+  a subscription nobody pays these amounts: they only hint at how fast its limits fill up.
 
 ### Checking that calculation against the real API (costs money)
 
@@ -402,6 +407,9 @@ Sends about 40 real requests, for about $2 on Opus 5.6, or about $1 with `--mode
 a chat about a made-up log. From its middle it goes on twice: once without Liber, and once through Liber with
 two plans. For each request, the report has what the calculator says is read from the cache and saved in it,
 and what the API charged for. The check has passed if the two are never more than 500 tokens apart.
+
+**It passed on 2026-12-31:** on Opus 5.6, the two were never more than 68 tokens apart. It's only needed again if
+Anthropic changes the caching rules.
 
 - It needs an Anthropic API key, from `ANTHROPIC_API_KEY` or typed in when it asks. The key is only sent to the
   API.
