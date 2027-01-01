@@ -86,7 +86,7 @@ def test_a_summary_becomes_a_frozen_block_in_the_first_live_user_message() -> No
 
 def test_appending_a_frozen_block_keeps_everything_before_it_byte_identical() -> None:
     # D5: a minor compaction appends; the system prompt, tools and earlier frozen blocks keep
-    # their exact bytes, so the provider's prefix cache still hits up to there.
+    # their exact bytes. (What the API's cache still has of them is another matter: D8.)
     parsed = parse(SIX_TURNS)
     first = summarize_operation(parsed.items, first=0, last=1, block_number=1, summaries=fixture_summaries(1))
     second = summarize_operation(parsed.items, first=2, last=3, block_number=2, summaries=fixture_summaries(1))

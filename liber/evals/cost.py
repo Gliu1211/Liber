@@ -25,9 +25,9 @@ What the numbers are not:
   here or there moves a result by a few percent, so results that close to each other are as good as equal.
 - Complete. Claude Code also sends small requests of its own, like a recap when the user is away. They would
   cost a little more in a chat that isn't kept short.
-- Checked. The caching rules are the documented ones; `--live` compares them with real requests (step 2 of the
-  ADR). Until that has passed, the report also says what adding a plan would cost if one open question goes the
-  wrong way (`if_the_setting_resets_the_cache`).
+- Checked in every part. `--live` compared the caching rules with real requests (step 2 of the ADR), and they
+  held (RULES_CHECKED). But that was one chat on Opus 5.6 with the one-hour cache, without breaks and without the
+  client's own compaction. It covers nothing else.
 - A comparison of the work. The model does the same in all four ways here. Whether it still finds what it
   needs is Tier 2's question. Whether it needs more requests or more reasoning after a plan isn't known, so
   the report says how much more it could reason before a saving is gone (`extra_reasoning`).
@@ -46,7 +46,6 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from itertools import pairwise
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any, Protocol
@@ -71,6 +70,10 @@ Message = dict[str, Any]
 
 MINUTE = 60
 HOUR = 60 * MINUTE
+
+# When `--live` last compared the caching rules with real requests, and passed. Only the owner runs it, and it's
+# needed again only if the rules change (docs/decisions/0030).
+RULES_CHECKED = "2026-12-31"
 
 # --- What the scripts assume ------------------------------------------------------------------------------
 # Sizes are in tokens, times in seconds.
@@ -242,22 +245,6 @@ def extra_reasoning(saving: float, bill: list[Charge], price: ModelPrice) -> flo
             price_of_one += output_rate(rates)
             in_history += 1
     return saving * 1_000_000 / price_of_one
-
-
-def if_the_setting_resets_the_cache(bill: list[Charge], price: ModelPrice) -> float:
-    """What the chat would cost more, at most, if question 1 of ADR 0030 goes the wrong way.
-
-    With a plan, Liber adds a setting (`thinking.block_binding`) to every request. The docs don't say
-    whether that makes the system prompt and the tools be saved again. If so, the first request with the
-    setting saves what it would have read; and the same for the first one without it, once the client has
-    compacted the chat.
-    """
-    extra = 0.0
-    for before, charge in pairwise(without_summaries(bill)):
-        if charge.edited != before.edited:
-            rates = price.rates_for(charge.use.total)
-            extra += charge.use.read * (write_rate(rates, charge.use) - rates.cache_read)
-    return extra / 1_000_000
 
 
 # --- The script's text --------------------------------------------------------------------------------------
@@ -611,9 +598,15 @@ def report(results: list[Result], model: str) -> str:
     lines = [
         "# What Liber costs with prompt caching",
         "",
-        f"Scripted chats on {model}, calculated with the list prices of {PRICING_DATE}. Nothing was sent to the "
-        "API. **Don't quote these numbers yet:** the caching rules are the documented ones, and nobody has "
-        "compared them with real requests so far (ADR 0030, step 2).",
+        f"Scripted chats on {model}, calculated with the list prices of {PRICING_DATE}. Nothing was sent to the API.",
+        "",
+        "**If you quote a number,** say that it's a scripted chat, which chat, which model and which cache it's for. "
+        "Give both comparisons (with no compaction and with the client's own) and the date of the prices, say where "
+        "Liber costs more (listed at the end), and never give one number alone.",
+        "",
+        "The caching rules come from the API's docs. They were compared with real requests on "
+        f"{RULES_CHECKED}, and they held (ADR 0030, step 2). That check was one chat on Opus 5.6 with the one-hour "
+        "cache, without breaks and without the client's own compaction. It covers nothing else.",
         "",
         "## The chats",
         "",
@@ -632,7 +625,7 @@ def report(results: list[Result], model: str) -> str:
         "- Liber, after breaks: the user accepts every suggestion as soon as there is one. It takes effect after "
         "the next break that is longer than the cache's lifetime.",
         "- Liber, past the threshold: Liber applies its suggestion itself, once a request is past 200,000 tokens "
-        "(LIBER_THRESHOLD_AUTO_APPLY). In both ways with Liber, the client still compacts too.",
+        "(LIBER_THRESHOLD_AUTO_APPLY, off by default). In both ways with Liber, the client still compacts too.",
     ]
     for lifetime, cache in LIFETIMES.items():
         lines += [
@@ -657,8 +650,6 @@ def report(results: list[Result], model: str) -> str:
         "- Extra reasoning: how many tokens more the model could reason in every request after the first plan "
         "before the saving is gone, compared with no compaction / with the client's own. Past the threshold it "
         "could be somewhat more, because the next plan would come sooner.",
-        "- If the setting resets the cache: what the chat would cost more, at most, if the setting that Liber adds "
-        "with a plan makes the system prompt and the tools be saved again (ADR 0030, question 1).",
         "",
         *table(DETAIL_COLUMNS, [row for result in results for row in detail_rows(result, price)]),
         "",
@@ -733,7 +724,6 @@ DETAIL_COLUMNS = [
     "Largest request",
     "Summary model",
     "Extra reasoning",
-    "If the setting resets the cache",
 ]
 
 
@@ -754,7 +744,6 @@ def detail_rows(result: Result, price: ModelPrice) -> list[list[str]]:
                 f"{played.largest_request:,}",
                 f"${summaries:.2f}",
                 " / ".join("-" if tokens is None else f"{tokens:,.0f}" for tokens in extra) if played.plans else "",
-                f"+${if_the_setting_resets_the_cache(played.bill, price):.2f}" if played.plans else "",
             ]
         )
     return rows

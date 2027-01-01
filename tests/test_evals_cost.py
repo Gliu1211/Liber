@@ -368,19 +368,6 @@ def test_without_a_plan_or_a_saving_there_is_nothing_to_use_up() -> None:
     assert cost.extra_reasoning(-0.001, [charge(1000, 4000)], PRICE) is None
 
 
-@pytest.mark.parametrize(("lifetime", "more"), [(FIVE_MINUTES, 5 - 0.20), (ONE_HOUR, 8 - 0.20)])
-def test_the_price_if_adding_a_plan_makes_everything_be_saved_again(lifetime: int, more: float) -> None:
-    """ADR 0030's open question 1. The first request with a plan would save what it reads by the docs."""
-    before, after = charge(90_000, 500, edited=False, lifetime=lifetime), charge(49_000, 500, lifetime=lifetime)
-    bill = [before, charge(40_000, 9000, lifetime=lifetime), after]
-    assert cost.if_the_setting_resets_the_cache(bill, PRICE) == pytest.approx(40_000 * more / 1_000_000)
-    expired = [before, charge(0, 49_000, lifetime=lifetime), after]
-    assert cost.if_the_setting_resets_the_cache(expired, PRICE) == 0
-    # Once the client has compacted the chat, the setting is gone again.
-    and_back = [*bill, charge(40_000, 9000, edited=False, lifetime=lifetime)]
-    assert cost.if_the_setting_resets_the_cache(and_back, PRICE) == pytest.approx(2 * 40_000 * more / 1_000_000)
-
-
 # --- The chats and the report ------------------------------------------------------------------------------
 
 
@@ -456,10 +443,28 @@ def test_the_numbers_behind_a_result() -> None:
     played = [played_for(2.0), played_for(1.5), Played(bill, plans=1), played_for(1.5)]
     result = Result(SMALL, FIVE_MINUTES, dict(zip([way.name for way in WAYS], played, strict=True)))
     # $1.00 less than without compaction, $0.50 less than the client's own. The one request with a plan could
-    # write that much more at $20 per million; and it reads 40,000 tokens that it may have to save again.
+    # write that much more at $20 per million.
     assert cost.detail_rows(result, PRICE) == [
-        ["small, five-minute cache: Liber, after breaks", "1", "0", "90,500", "$0.02", "50,000 / 25,000", "+$0.19"]
+        ["small, five-minute cache: Liber, after breaks", "1", "0", "90,500", "$0.02", "50,000 / 25,000"]
     ]
+    assert len(cost.DETAIL_COLUMNS) == 6
+
+
+def test_the_report_says_how_to_quote_it_and_what_is_checked() -> None:
+    """ADR 0030's rules for a claim, and how little the paid check covered. The report is for another model than
+    the check, so it has to name that one too."""
+    text = cost.report([a_result(SMALL, ONE_HOUR, 2.0, 2.0, 2.3, 1.9)], "claude-sonnet-5-6")
+    advice = next(line for line in text.splitlines() if line.startswith("**If you quote a number,**"))
+    for rule in ("scripted chat", "which chat", "which model", "which cache", "both comparisons"):
+        assert rule in advice
+    for rule in ("date of the prices", "where Liber costs more", "never give one number alone"):
+        assert rule in advice
+    checked = next(line for line in text.splitlines() if cost.RULES_CHECKED in line)
+    for limit in ("one chat on Opus 5.6", "one-hour cache", "without breaks", "without the client's own compaction"):
+        assert limit in checked
+    assert "come from the API's docs" in checked and "It covers nothing else." in checked
+    threshold = next(line for line in text.splitlines() if line.startswith("- Liber, past the threshold"))
+    assert "off by default" in threshold
 
 
 def test_the_report_says_where_liber_costs_more() -> None:

@@ -1173,3 +1173,27 @@ Template:
 - `tests/test_going_back.py`: `proxied` can take a model for the worker, `Chat.make_plan` makes a plan without applying it, and `Sent` also keeps the headers.
 - make check: all its parts pass, run side by side: format, lint, types, 1,209 tests, Tier 1 gate (baseline untouched).
 - Next step: step 2 of ADR 0032 (templates for the test chats: the format, the checks, the first two), as its own PR. It's the owner's to start. Still open for the owner: the run of the paid check (ADR 0030, step 2), and the decisions on ADR 0026 and ADR 0033 (its own pull request).
+
+## 2026-12-31 — The paid check passed, so the cost calculator may be quoted (ADR 0030, step 2)
+- Done, as the owner asked, after their run of `uv run python -m liber.evals.cost --live` on Opus 5.6: 40 requests, $1.54. **It passed.** What the calculator said about the cache was never more than 68 tokens off (500 were allowed). The report's sums were worked out again from its table, and they're right.
+- **The two questions of ADR 0030:**
+  - On Opus 5.6, the setting that Liber adds with a plan doesn't make the system prompt and the tools be saved again. Other models weren't checked.
+  - A second plan does **not** read the first one's frozen block from the cache. Its 10,154 tokens were saved again, for $0.08.
+- What changed:
+  - [ADR 0030](decisions/0030-measure-cost-with-prompt-caching.md) has the result, and the calculator's tables for Opus 5.6.
+  - The notes that said not to quote the numbers are gone (README, ARCHITECTURE.md §12, the calculator's report). In their place is how to quote them, and what the check was: one chat on Opus 5.6 with the one-hour cache, without breaks and without the client's own compaction. It covers nothing else.
+  - The report's column for "if the setting resets the cache" is gone, with its function. The check has answered that for Opus 5.6.
+  - ARCHITECTURE.md said that a further summary finds the earlier blocks in the cache (D8). It doesn't, and now it says so, and so do the comments that had repeated it. ADR 0009 has a note. Two more places there are right again: the cache marker of §5 was never built (ADR 0009), and what a whole chat costs is calculated, not measured (§7).
+- **What the numbers say** is in ADR 0030, with the chats, the model, the cache and the date of the prices. In short, for these scripted chats on Opus 5.6 with the one-hour cache: if plans wait for a break, none takes effect in five of the six, and Liber only adds the cost of its summaries. Most of what it saves there against the client's own comes from plans applied while the cache is alive: by auto-apply (off by default), or with "Apply at the next turn" once the chat is past the threshold. Both cost the same, to the cent. (The calculator doesn't have the button; that was tried with a throwaway script.)
+- **Found (not fixed):** `plan/cost.py` counts the earlier frozen blocks as cached when a further summary is applied. So `liber plan show`, the suggestions and the dashboard show too low a one-time cost for every further summary, and so for every suggestion after the first plan.
+- **Proposed follow-ups (owner to decide):**
+  - A cache marker at the end of the frozen blocks. ADR 0009 decided against it for two reasons: the client's own markers were thought to be enough, and a marker that isn't in every request would change the blocks' bytes (A2). With it, the estimate in `plan/cost.py` would be right for a further summary. Without it, the estimate has to change. The amounts are small: cents per plan.
+  - Step 3 of ADR 0030: the owner's real chats. It's free and runs on the owner's computer.
+- Review: two independent reviewers, one for the change and one for its numbers, and a third one that checked their 16 findings. 15 were right and led to a change, all of it in comments, docs, the report's text and the test for that text. The most important ones:
+  - This entry said that most of what Liber saves with the one-hour cache needs auto-apply. That's wrong: the button does the same.
+  - The rules for quoting left out the model, and "never one number alone". The model matters: for "a working day" with the one-hour cache, past the threshold, the calculator says +4% against the client's own on Fable 5.1, and -5% on Opus 5.6.
+  - The limits named only the five-minute cache and breaks. The client's own compaction wasn't in the check either, and it's in every comparison with the client's own where the chat got long enough.
+  - Five comments still said that the earlier blocks stay cached.
+  - Then two new readers went over the corrected version, and a third one over what they found: 6 more small changes. One of them: "everything else rests on the docs" wasn't true for other models, because the docs don't say what Liber's setting does there.
+- make check: all its parts pass, run side by side: format, lint, types, 1,206 tests on Windows (2 skipped), Tier 1 gate (baseline untouched).
+- Next step: the follow-ups above, and step 2 of ADR 0032. All are the owner's to start.

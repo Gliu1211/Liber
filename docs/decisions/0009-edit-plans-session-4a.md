@@ -91,6 +91,9 @@ rule 1.
      can vary per request. Adding it only sometimes would change the frozen prefix's bytes and
      break A2. **Decided (owner):** don't add one. The client's own markers already cover
      caching, and byte-stable rendering (A2) matters more.
+     (Note, 2026-12-31: for a further summary, they don't cover it. Without a marker there, the API saves
+     the earlier frozen blocks again, [ADR 0030](0030-measure-cost-with-prompt-caching.md), step 2. The
+     decision stands unless the owner changes it.)
 4. **Held back until 4b:** if the rendered request still contains thinking or
    redacted_thinking blocks, Liber sends the client's request unedited. The outcome is
    `passthrough`, with `edit_skipped` explaining. Edits whose summaries removed every thinking
