@@ -285,6 +285,11 @@ Results are written to `evals/results/latest.json` and compared to the committed
 - **Cost:** from the `usage` of every call a condition needs, input and output: its questions, the client's compaction call, and Liber's background summary calls. The tasks don't use prompt caching, so these costs compare conditions; they don't predict what a real chat saves.
 - Tier 2 is a **release gate**, not a merge gate: results are tracked over time in `evals/history/`, and a regression blocks a release until diagnosed.
 
+### The larger quality test (built in steps; [ADR 0032](docs/decisions/0032-a-larger-quality-test.md))
+- Tier 2 has seven tasks. That's too few to say whether Liber's way of compacting keeps more than the API's own. This test has many more. Each is a **template**: a chat with gaps for names, numbers and files, which a seed fills in. After the chat was compacted, eight questions are drawn at random. Code grades the answers, not a judge.
+- **So far** there are the format of the chats, the grading, and two of the templates (`liber/evals/compare/`). Nothing can be run or paid for yet; the ADR has the steps.
+- `uv run python -m liber.evals.compare --show release_walkthrough` prints a chat with its questions, to read it before it's used.
+
 ### Cost with prompt caching (calculated, free; [ADR 0030](docs/decisions/0030-measure-cost-with-prompt-caching.md))
 - Real chats use prompt caching, so what Liber saves in dollars depends on what is read from the cache and what is saved there again. `liber/evals/cost.py` sends scripted chats through Liber's real request path to a stand-in API that keeps a cache by the documented rules (`liber/evals/prompt_cache.py`).
 - **Four ways per chat:** no compaction; the client's own; Liber with its suggestions applied after breaks; Liber with its suggestion applied past the threshold. Each with the five-minute and the one-hour cache. In both ways with Liber, the client still compacts if the chat gets that far.
@@ -340,6 +345,11 @@ liber/
     prompt_cache.py   the provider's caching rules: what a request reads and saves (§12, ADR 0030)
     cost.py           what scripted chats cost with prompt caching, with Liber and without (§12)
     cost_check.py     the same rules checked against the real API; the owner runs it (§12)
+    compare/          the larger quality test, built in steps (§12, ADR 0032)
+      chats.py        the format of its chats, and the tools in them
+      checks.py       the questions after the compaction, and the code that grades the answers
+      filler.py       long files, logs and reports, made from a seed
+      templates/      the chats: one file per kind of task
 tests/
   fixtures/           recorded requests/responses (scrubbed of keys)
 evals/
