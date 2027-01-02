@@ -1231,11 +1231,11 @@ Template:
   - The tests check the rules for every template in the list, each with four seeds. So a new template is tested as soon as it's in the list. Only for questions that ask for a file, it needs right and wrong samples.
 - **Size and price:** about 47,000 and 67,000 tokens per chat, before the model writes anything. That's an estimate: an old public tokenizer, corrected by the real counts of Tier 2's runs. So the long chats are larger than the ADR's "about 60,000": 30 results of 8,000 characters don't fit into that. They keep that length, because such loops are what this kind of chat is about. By the ADR's own calculation, the whole test then costs about $111 to $142, not $105 to $135. The first run (step 5) will show the real numbers.
 - How it was checked, all offline:
-  - Graders, format and templates were broken on purpose in 65 ways, one at a time. The tests notice all of them.
+  - Graders, format and templates were broken on purpose in 81 ways, one at a time. The tests notice all of them.
   - The same seed gives the same chats on Python 3.11.9 (the owner's version, but on Linux), 3.11.18 and 3.13.
   - Both chats went through Liber's real request path, with made-up replies and summaries, and were compacted after each third. Each time, the last two exchanges stayed word for word, and a question could be asked afterwards.
-- Review: independent reviewer run. It answered 39 questions from the chats alone, all of them right (but it had read the templates before), and tried replies that a real model might give. Fixed:
-  - **Two answers counted as a right one** if the right one came first: "8482, or 8855", "Ines, Jonas". Now they're wrong. A remark is still fine: "8482, not 8855".
+- Review: independent reviewer run, twice. It answered 63 questions from the chats, all of them right (but it had read the templates before), and tried replies that a real model might give. Fixed:
+  - **Two answers counted as a right one** if the right one came first: "8482, or 8855", "Ines, Jonas". The first fix had holes of its own: "8482 (I don't know why it changed)" became "don't know". Now the question says that nothing else belongs in the answer line. If a model adds something all the same, a remark is fine ("8482, not 8855"), and a second answer isn't. Tried with about 350 made-up replies; a few odd ones still get through, such as "8482, otherwise 8855".
   - In `release_walkthrough`, the user said how long files are kept, and the config file said something else. It sounded like a contradiction, and a model might have pointed it out. Now it's clear that the user means the time after the release.
   - Two questions had the same answer in every chat (SQLite and Excel), so they could be guessed. The seed decides them now, and a test checks that for every template.
   - Old values in `limits.py` were just wrong, not "mixed up".
@@ -1247,3 +1247,5 @@ Template:
   - For step 4: "checks whose answer is still in the context" (the ADR's evidence retention) will look too good for `slow_service`. The user lists the settings, so a summary can still have their names and not say any more how they went.
   - "A wrong result of a calculation is just wrong" (ADR 0032) isn't built. It comes with the first template that has a calculation ("Reasons", step 6).
   - Not run on Windows yet.
+- make check: all its parts pass, run side by side: format, lint, types, 1,365 tests, Tier 1 gate (baseline untouched).
+- Next step: step 3 of ADR 0032 (the conditions), and step 1 of ADR 0033 (the check of the summary prompts), each as its own PR. Both are the owner's to start. ADR 0033's steps 1 to 3 come before ADR 0032's pilot. Still open for the owner: the decision on ADR 0026, which two of the conditions need.

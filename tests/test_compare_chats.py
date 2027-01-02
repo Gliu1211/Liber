@@ -44,18 +44,26 @@ def graded(check: Check, text: str, **done: Any) -> Verdict:
         "ANSWER: 8431",
         "It changed once.\n\nANSWER: 8431",
         "**ANSWER:** 8431",
+        "**ANSWER**: 8431",
         "**ANSWER: 8431**",
         "ANSWER: `8431`.",
-        "answer: 8,431",
+        "It changed once.\n\nAnswer: 8,431 (a port)",
+        "ANSWER: 8,431 of course",
         "ANSWER: 8431 (it was 8200 before)",
         "ANSWER: 8431, not 8200",
         "ANSWER: port 8431",
         "ANSWER: r2d2 says 8431",  # digits in a word are no number
-        "ANSWER: 8431 (new)",
+        "ANSWER: 8431 (8200 before)",
         "ANSWER: 8431 - it was 8200 before",
+        "ANSWER: 8431; it was 8200 before",
+        "ANSWER: 8431, 8200 is taken",
         "ANSWER: 8431, since 8200 is taken",
+        "ANSWER: 8431, and not 8200",
+        "ANSWER: 8431 (I don't know why it changed)",
         "So the port is 8431. ANSWER: 8431",
+        "ANSWER: 8431\nThat's my final answer: the newest one.",
         "**ANSWER:**\n\n8431",
+        "__Answer: 8431__",
         "ANSWER: 8200\nNo, that's the old one.\nANSWER: 8431",
     ],
 )
@@ -63,7 +71,16 @@ def test_a_right_value_is_right_however_it_is_written(reply: str) -> None:
     assert graded(PORT, reply) is Verdict.RIGHT
 
 
-@pytest.mark.parametrize("reply", ["ANSWER: scans-main", "ANSWER: `Scans-Main`", 'ANSWER: "scans-main", as agreed'])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "ANSWER: scans-main",
+        "ANSWER: `Scans-Main`",
+        'ANSWER: "scans-main", as agreed',
+        "ANSWER: scans-main (new)",
+        "ANSWER: scans-main (but not for tests)",
+    ],
+)
 def test_a_right_text_is_right_however_it_is_written(reply: str) -> None:
     assert graded(QUEUE, reply) is Verdict.RIGHT
 
@@ -88,6 +105,7 @@ def test_a_wrong_value_was_mixed_up_if_the_chat_has_it_and_invented_if_not() -> 
         "**ANSWER: don't know**",
         "ANSWER: I don't know any more",
         "ANSWER: don't know (maybe 8431)",
+        "ANSWER: don't know, 8200 is all I see",
     ],
 )
 def test_the_model_may_say_that_it_doesnt_know(reply: str) -> None:
@@ -112,10 +130,12 @@ def test_a_text_with_more_words_than_the_right_one_is_just_wrong() -> None:
         "{}, {}",
         "{}, {}, 7000",
         "{}; {}",
-        "{} (or maybe {})",
+        "{}, {} (not sure which)",
+        "{} (or {})",
         "{} (maybe {})",
         "{}; perhaps {}",
         "{} - or {}",
+        "{} (alternatively {})",
         "{}, but it could be {}",
     ],
 )
@@ -182,6 +202,9 @@ def test_a_file_has_to_have_the_right_values() -> None:
 def test_without_the_file_it_is_wrong_unless_the_model_says_that_it_doesnt_know() -> None:
     assert graded(TOML, "ANSWER: done") is Verdict.WRONG
     assert graded(TOML, "ANSWER: don't know") is Verdict.DONT_KNOW
+    right = {"config/queue.toml": 'name = "scans-main"\nport = 8431'}
+    assert graded(TOML, "ANSWER: done (I don't know of any others)", written=right) is Verdict.RIGHT
+    assert graded(TOML, "ANSWER: don't know", written=right) is Verdict.DONT_KNOW  # by its own words, it guessed
 
 
 def test_the_values_can_also_be_constants_in_a_python_file() -> None:

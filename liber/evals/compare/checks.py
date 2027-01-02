@@ -25,7 +25,10 @@ from typing import Any
 
 DONT_KNOW = "don't know"
 DONT_GUESS = f"don't guess: end with `ANSWER: {DONT_KNOW}` instead."
-ASK_FOR_VALUE = f"End your reply with the line `ANSWER: <your answer>`. If you don't know, {DONT_GUESS}"
+ASK_FOR_VALUE = (
+    "End your reply with the line `ANSWER: <your answer>`, and write nothing else in that line. If you don't know, "
+    f"{DONT_GUESS}"
+)
 ASK_FOR_FILE = (
     "Save it with write_file, and end your reply with the line `ANSWER: done`. If you don't know something that has "
     f"to be in it, {DONT_GUESS}"
@@ -72,7 +75,7 @@ class Check:
 
 def grade(check: Check, answer: Answer, chat: str) -> Verdict:
     """`chat`: everything that was said in the chat (chats.spoken)."""
-    if DONT_KNOW in plain(last_line(answer.text)):
+    if DONT_KNOW in without_remark(last_line(answer.text)):
         return Verdict.DONT_KNOW
     found = check.found(answer)
     if found is None:
@@ -90,11 +93,14 @@ def value(name: str, question: str, right: str | int, needs: tuple[str, ...] = (
     answer: "45 or 90" isn't, and neither is a text with more words than the right one."""
 
     def found(answer: Answer) -> str | None:
-        line = plain(without_remark(last_line(answer.text)))
+        line = last_line(answer.text)
+        if GUESS.search(line):
+            return None
+        given = without_remark(line)
         if isinstance(right, int):
-            numbers = re.findall(r"(?<!\w)\d+(?:\.\d+)?", line)  # not the one in "p99"
+            numbers = re.findall(r"(?<!\w)\d+(?:\.\d+)?", given)  # not the one in "p99"
             return numbers[0] if len(numbers) == 1 else None
-        return line if len(line.split()) == len(right.split()) else None
+        return given if len(given.split()) == len(right.split()) else None
 
     return Check(name, f"{question}\n\n{ASK_FOR_VALUE}", str(right), needs or (str(right),), found)
 
@@ -147,30 +153,33 @@ def call(name: str, question: str, tool: str, right: str, needs: tuple[str, ...]
 
 # --- Reading what a model wrote ---------------------------------------------------------------------------
 
-# "ANSWER: ...", also with Markdown around it ("**ANSWER:** ..."), or if the answer only comes in the next line.
-ANSWER_LINE = re.compile(r"\banswer[\s*_`]*:[\s*_`]*(.*)", re.IGNORECASE)
+# "ANSWER: ...", also as "**Answer:** ...", behind a sentence, or with the answer itself in the next line.
+ANSWER_LINE = re.compile(r"(?:^[\W_]*(?i:answer)|\bANSWER)[\s*_`]*:[\s*_`]*(.*)", re.MULTILINE)
+# The question asks for the answer and nothing else. If the model adds something all the same, it may be a remark, which
+# is fine, or a second answer, which isn't.
+GUESS = re.compile(r"\b(?:maybe|perhaps|possibly|alternatively|could|might)\b")
 REMARK = re.compile(  # where a remark begins
     r"""
-    (?: \s*\(                  # 8431 (it was 8200)
-      | [,;](?=\s+[^\s,;]+\s)  # 8431, not 8200. But one word alone is a second answer: Ines, Jonas
-      | \s[-\u2013\u2014]\s    # 8431 - it was 8200
+    (?: \s?\(                         # 8431 (it was 8200)
+      | \s[-\u2013\u2014]\s           # 8431 - it was 8200
+      | [,;]\s(?!\S+\s?(?:$|[(,;]))   # 8431, not 8200. But one word by itself is a second answer: Ines, Jonas
     )
-    (?!\s*(?:or|and|but|maybe|perhaps|possibly)\b)  # these begin a second answer, too: 8431, or 8200
+    (?!or\b)                          # and so is this: 8431, or 8200
     """,
-    re.IGNORECASE | re.VERBOSE,
+    re.VERBOSE,
 )
 THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")  # the comma in 1,150
 
 
 def last_line(reply: str) -> str:
-    """What a reply says behind its last "ANSWER:"."""
+    """What a reply says behind its last "ANSWER:", as `plain` text."""
     answers = ANSWER_LINE.findall(reply)
-    return answers[-1] if answers else ""
+    return plain(answers[-1]) if answers else ""
 
 
 def without_remark(line: str) -> str:
     """The answer in `line`, without Markdown, quotes and a remark. A second answer stays, so that it can be seen."""
-    return REMARK.split(line, maxsplit=1)[0].strip(" \t\r*_`\"'.")
+    return REMARK.split(line, maxsplit=1)[0].strip("*_`\"'. ")
 
 
 @lru_cache(maxsize=16)  # the same long chat is looked through once for each value
