@@ -39,8 +39,8 @@ def listed(changes: list[str]) -> str:
 
 
 def report(random: Random, change: str, result: str) -> str:
-    """What a replay gives: a lot about single requests, and the result at a random place in between. (Liber's summary
-    model only gets the start of a long report. It should see some of the results, but not all.)"""
+    """What a replay gives: a lot about single requests, and the result at a random place in between. (Of a long
+    report, Liber's summary model only gets the start. It should see some of the results there, but not all.)"""
     parts = ("First minute", "Busy minutes", "Slow requests", "Quiet minutes", "Last minute")
     sections = [f"== {part}\n{filler.observations(random, 1_430)}" for part in parts]
     sections.insert(random.randrange(len(sections) + 1), f"== Result\n{result}\n")
@@ -97,9 +97,9 @@ def slow_service(random: Random) -> Chat:
     time with one change, and most changes don't help. What was tried, and how it went, is only in the chat."""
     service = random.choice(SERVICES)
     target, today = random.randrange(410, 590), random.randrange(1900, 2400)
-    (database, early), (cache, middle), (web_server, late) = (
-        replays(random, service, part, today, target) for part in SETTINGS
-    )
+    database, early = replays(random, service, "database", today, target)
+    cache, middle = replays(random, service, "cache", today, target)
+    web_server, late = replays(random, service, "web server", today, target)
     first_third = (
         Turn(
             f"{service} is slow since Tuesday: one request in a hundred takes {today} ms or longer, and we want to get "
@@ -124,10 +124,7 @@ def slow_service(random: Random) -> Chat:
             "that we can use?",
             *late,
         ),
-        Turn(
-            "Okay, that's enough for today. From now on, replays run at night, and we'll get the reports in the "
-            "morning. Do you know a good song for the way home?"
-        ),
+        Turn("Okay, that's enough for today. Do you know a good song for the way home?"),
         Turn("Nice choice. Let me just get my coat."),
     )
     return Chat(

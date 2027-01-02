@@ -16,6 +16,7 @@ What to keep to when writing a template (tests/test_compare_templates.py checks 
   They ask for what matters to go on with the work, not for a detail that nobody mentioned (that's step 8).
 - **The chat is the only place for what a check needs.** It's not in the system prompt, not in a file that stays, and
   not in what a tool gives once the chat is over (`Tool.later`). Otherwise every condition could look it up.
+- **No check has the same answer in every chat,** or the model could guess it.
 - **Numbers that a check asks for have three or four digits.** The filler has none of these. With small ones, a wrong
   answer would always be "somewhere in the chat".
 - A turn names files and arguments in `backticks`, exactly as the tools know them.
@@ -196,7 +197,7 @@ def unusable(chat: Chat, played: Played) -> dict[str, str]:
 
 
 def drawn(chat: Chat, random: Random, leave_out: Collection[str] = ()) -> list[Check]:
-    """Eight checks at random, in turn from each third: something said early, in the middle, late, early, ...
+    """Eight checks at random, in turn from each third: something said early, in the middle and late.
 
     To be called after the compaction, and once per chat: every condition gets the same checks. `leave_out`: the names
     of unusable ones. If that leaves fewer than eight, the chat can't be used."""
@@ -205,4 +206,5 @@ def drawn(chat: Chat, random: Random, leave_out: Collection[str] = ()) -> list[C
     ]
     for third in thirds:
         random.shuffle(third)
+    random.shuffle(thirds)  # or the last third would always get two of the eight, and the others three
     return [check for in_turn in zip_longest(*thirds) for check in in_turn if check is not None][:DRAWN]

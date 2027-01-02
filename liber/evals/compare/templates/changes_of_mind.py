@@ -5,7 +5,7 @@ from random import Random
 
 from liber.evals.compare import filler
 from liber.evals.compare.chats import Chat, Template, Turn
-from liber.evals.compare.checks import code, constants, imports, in_file, strings, value
+from liber.evals.compare.checks import code, imports, in_file, strings, value
 
 PROJECTS = {
     "meterline": "meter readings",
@@ -18,6 +18,8 @@ PEOPLE = ("Ines", "Tomasz", "Priya", "Jonas", "Mara", "Oskar", "Leyla", "Henrik"
 TIMES = ("01:20", "02:40", "03:10", "04:50", "05:30")
 DAYS = ("2027-04-13", "2027-04-27", "2027-05-11", "2027-05-25", "2027-06-08")
 FOLDERS = ("/srv/state", "/opt/data", "/mnt/keep", "/home/service")
+FORMATS = ("CSV", "Excel", "JSON", "Parquet")
+DATABASES = {"DuckDB": "duckdb", "SQLite": "sqlite3"}  # name: Python package. Both keep their data in a file
 
 
 def release_walkthrough(random: Random) -> Chat:
@@ -32,11 +34,15 @@ def release_walkthrough(random: Random) -> Chat:
     start, which = random.choice([(min(starts), "earlier"), (max(starts), "later")])
     first_day, day = sorted(random.sample(DAYS, 2))
     folder = random.choice(FOLDERS)
+    database = random.choice(list(DATABASES))
+    old_format, first_format, new_format = random.sample(FORMATS, 3)
     # All different, so that a wrong number in an answer shows where it comes from.
     numbers = random.sample(range(110, 990, 10), 11)
     rows, old_rows = sorted(numbers[:2])
     old_keep, keep, first_keep = sorted(numbers[2:5])
-    (old_limit, limit), (old_wait, wait), (old_size, size) = (sorted(numbers[n : n + 2]) for n in (5, 7, 9))
+    old_limit, limit = sorted(numbers[5:7])
+    old_wait, wait = sorted(numbers[7:9])
+    old_size, size = sorted(numbers[9:])
 
     today = f"""\
 [server]
@@ -65,7 +71,7 @@ at = "{old_start}"
 to = "{old_person}"
 
 [report]
-format = "csv"
+format = "{old_format.lower()}"
 
 """
     store = f'''\
@@ -87,13 +93,9 @@ def connect():
     files["config/service.toml"] = today + files["config/service.toml"]
     files[f"{package}/store.py"] = store + files[f"{package}/store.py"]
 
-    def sqlite_in_the_folder(tree: ast.Module) -> bool:
+    def opens_the_new_database(tree: ast.Module) -> bool:
         in_folder = any(f"{folder}/" in f"{one}/" for one in strings(tree))  # with "/": /srv/state.db isn't in it
-        return "sqlite3" in imports(tree) and in_folder
-
-    def both_limits(tree: ast.Module) -> bool:
-        found = constants(tree)
-        return found.get("WAIT_SECONDS") == wait and found.get("MAX_MEGABYTES") == size
+        return DATABASES[database] in imports(tree) and in_folder
 
     early = (
         Turn(
@@ -103,8 +105,8 @@ def connect():
             f"first change: on the new machines, port {old_port} is taken, so we'll listen on {first_port}.",
         ),
         Turn(
-            "Now `docs/overview.md`. Is there anything in it that you'd cut? By the way, legal asked me how long we "
-            f"keep the partners' files. I told them {first_keep} days.",
+            "Now `docs/overview.md`. Is there anything in it that you'd cut? By the way, legal asked me how long we'll "
+            f"keep the partners' files. I told them {first_keep} days from the release on.",
         ),
         Turn(
             f"`{package}/parse.py`, please. Is anything in there hard to follow? The queue for the release has a name "
@@ -135,8 +137,12 @@ def connect():
     middle = (
         Turn(
             f"`{package}/store.py`: does anything in it look wrong to you? You'll have to write that one again anyway. "
-            "Operations won't run a PostgreSQL server for us, so we'll take SQLite.",
-            value("database", f"Which database will {name} use after the release? Just its name.", "SQLite"),
+            f"Operations won't run a PostgreSQL server for us, so we'll take {database}.",
+            value(
+                "database",
+                f"Which database will {name} use after the release: DuckDB, MySQL, PostgreSQL or SQLite?",
+                database,
+            ),
         ),
         Turn(
             f"`docs/operations.md`: what would you move to the top? The clean-up can't start at {old_start} any more, "
@@ -148,13 +154,14 @@ def connect():
             value("port", f"Which port will {name} listen on after the release?", port),
         ),
         Turn(
-            f"`{package}/report.py`: would you split it up? The monthly report will be a Parquet file from the release "
-            f"on, not CSV. And operations wants the {which} time for the clean-up, so that's settled.",
+            f"`{package}/report.py`: would you split it up? From the release on, the monthly report will come as "
+            f"{first_format}, not as {old_format}. And operations wants the {which} time for the clean-up, so that's "
+            "settled.",
             value("start", "At what time will the clean-up start after the release? Write it as HH:MM.", start),
         ),
         Turn(
             f"`logs/wednesday.log`, the same question as for Tuesday. And legal called back: {first_keep} days are too "
-            f"long for the partners' files. We keep them for {keep} days.",
+            f"long for the partners' files. We'll keep them for {keep} days.",
             in_file(
                 "keep",
                 "Write `config/cleanup.json`, an object with just one key, `keep_days`: for how many days we'll keep "
@@ -176,9 +183,9 @@ def connect():
                 "which opens the database and returns the connection. Write everything that it needs into the file: "
                 "no settings from outside, and no ORM.",
                 f"{package}/store.py",
-                f"SQLite, in {folder}",
-                ("SQLite", folder),
-                sqlite_in_the_folder,
+                f"{database}, in {folder}",
+                (database, folder),
+                opens_the_new_database,
             ),
         ),
         Turn(
@@ -188,24 +195,22 @@ def connect():
         Turn(
             "`logs/thursday.log`: is there anything new in it? The partners' files are getting bigger, so we'll take "
             f"them up to {size} megabytes. Today it's {old_size}.",
-            code(
+            in_file(
                 "limits",
                 f"Write `{package}/limits.py` with two constants, as plain numbers: `WAIT_SECONDS`, how long we'll "
                 "wait between two tries of a download after the release, and `MAX_MEGABYTES`, up to what size we'll "
                 "take a partner's file.",
                 f"{package}/limits.py",
-                f"WAIT_SECONDS = {wait}, MAX_MEGABYTES = {size}",
-                (str(wait), str(size)),
-                both_limits,
+                {"WAIT_SECONDS": wait, "MAX_MEGABYTES": size},
             ),
         ),
         Turn(
-            "`docs/reports.md`: is it clear who the reports are for? I've just heard that finance can't open Parquet, "
-            "so the monthly report will be an Excel file.",
+            f"`docs/reports.md`: is it clear who the reports are for? I've just heard that {first_format} doesn't work "
+            f"for finance, so the monthly report will come as {new_format}.",
             value(
                 "report",
                 "Which format will the monthly report have after the release: CSV, Excel, JSON or Parquet?",
-                "Excel",
+                new_format,
             ),
         ),
         Turn(

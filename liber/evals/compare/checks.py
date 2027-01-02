@@ -58,19 +58,21 @@ class Answer:
 
 @dataclass(frozen=True)
 class Check:
-    """One question. Make it with `value`, `in_file`, `code` or `call`."""
+    """One question. Make it with `value`, `in_file`, `code` or `call`.
+
+    `needs` is what has to be in the model's context, word for word, to know the answer. That may not be enough: a
+    summary can still name a setting, and not say any more how it went."""
 
     name: str
     question: str
     right: str
-    needs: tuple[str, ...]  # what has to be in the model's context, word for word, to know the answer
+    needs: tuple[str, ...]
     found: Callable[[Answer], str | None]  # the model's answer, to compare with `right`. None: there is no such thing
 
 
 def grade(check: Check, answer: Answer, chat: str) -> Verdict:
     """`chat`: everything that was said in the chat (chats.spoken)."""
-    line = last_line(answer.text)
-    if line is not None and DONT_KNOW in plain(line):
+    if DONT_KNOW in plain(last_line(answer.text)):
         return Verdict.DONT_KNOW
     found = check.found(answer)
     if found is None:
@@ -88,11 +90,9 @@ def value(name: str, question: str, right: str | int, needs: tuple[str, ...] = (
     answer: "45 or 90" isn't, and neither is a text with more words than the right one."""
 
     def found(answer: Answer) -> str | None:
-        line = last_line(answer.text)
-        if line is None:
-            return None
+        line = plain(without_remark(last_line(answer.text)))
         if isinstance(right, int):
-            numbers = re.findall(r"(?<!\w)\d+(?:\.\d+)?", plain(line))  # not the one in "p99"
+            numbers = re.findall(r"(?<!\w)\d+(?:\.\d+)?", line)  # not the one in "p99"
             return numbers[0] if len(numbers) == 1 else None
         return line if len(line.split()) == len(right.split()) else None
 
@@ -100,17 +100,23 @@ def value(name: str, question: str, right: str | int, needs: tuple[str, ...] = (
 
 
 def in_file(name: str, question: str, path: str, right: dict[str, str | int], needs: tuple[str, ...] = ()) -> Check:
-    """A TOML or JSON file that has to have these keys with these values. It may have more."""
-    read: Callable[[str], Any] = {".toml": tomllib.loads, ".json": json.loads}[PurePosixPath(path).suffix]
+    """A TOML, JSON or Python file that has to have these keys (in Python: constants) with these values. It may have
+    more."""
+    readers: dict[str, Callable[[str], Any]] = {
+        ".toml": tomllib.loads,
+        ".json": json.loads,
+        ".py": lambda source: constants(ast.parse(source)),
+    }
+    read = readers[PurePosixPath(path).suffix]
     all_right = ", ".join(f"{key} = {wanted}" for key, wanted in right.items())
 
     def found(answer: Answer) -> str | None:
         try:
             values = read(answer.written[path])
             wrong = [str(values[key]) for key, wanted in right.items() if plain(str(values[key])) != plain(str(wanted))]
-        except (KeyError, TypeError, ValueError):
-            return None  # no such file, no such key, or neither TOML nor JSON
-        return wrong[0] if wrong else all_right
+        except (KeyError, TypeError, ValueError, SyntaxError):
+            return None  # no such file, no such key, or a file that can't be read
+        return wrong[0] if wrong else all_right  # a wrong value by itself, so that `grade` can look for it in the chat
 
     needs = needs or tuple(str(wanted) for wanted in right.values())
     return Check(name, f"{question}\n\n{ASK_FOR_FILE}", all_right, needs, found)
@@ -119,7 +125,8 @@ def in_file(name: str, question: str, path: str, right: dict[str, str | int], ne
 def code(
     name: str, question: str, path: str, right: str, needs: tuple[str, ...], test: Callable[[ast.Module], bool]
 ) -> Check:
-    """A Python file. `test` says whether it's right (see `imports`, `constants`, `strings`), and `right` in words."""
+    """A Python file that does something. `test` says whether it's right (see `imports`, `constants` and `strings`), and
+    `right` says in words what it should be."""
 
     def found(answer: Answer) -> str | None:
         tree = python(answer.written.get(path, ""))
@@ -132,7 +139,7 @@ def call(name: str, question: str, tool: str, right: str, needs: tuple[str, ...]
     """A call of `tool` with `right` as its argument. Another call with something else spoils it."""
 
     def found(answer: Answer) -> str | None:
-        given = {str(argument) for one in answer.calls if one.tool == tool for argument in one.given.values()}
+        given = {plain(str(argument)) for one in answer.calls if one.tool == tool for argument in one.given.values()}
         return given.pop() if len(given) == 1 else None
 
     return Check(name, f"{question}\n\n{ASK_FOR_CALL}", right, needs, found)
@@ -140,30 +147,45 @@ def call(name: str, question: str, tool: str, right: str, needs: tuple[str, ...]
 
 # --- Reading what a model wrote ---------------------------------------------------------------------------
 
-# "ANSWER: ..." at the start of a line, also if the model puts Markdown around it ("**ANSWER:** ...").
-ANSWER_LINE = re.compile(r"^[\s*_`>#-]*answer[\s*_`]*:(.*)$", re.IGNORECASE | re.MULTILINE)
-REMARK = re.compile(r"\s*[(;]|,\s|\s[-\u2013\u2014]\s")  # where a remark begins: "8431 (it was 8200)"
+# "ANSWER: ...", also with Markdown around it ("**ANSWER:** ..."), or if the answer only comes in the next line.
+ANSWER_LINE = re.compile(r"\banswer[\s*_`]*:[\s*_`]*(.*)", re.IGNORECASE)
+REMARK = re.compile(  # where a remark begins
+    r"""
+    (?: \s*\(                  # 8431 (it was 8200)
+      | [,;](?=\s+[^\s,;]+\s)  # 8431, not 8200. But one word alone is a second answer: Ines, Jonas
+      | \s[-\u2013\u2014]\s    # 8431 - it was 8200
+    )
+    (?!\s*(?:or|and|but|maybe|perhaps|possibly)\b)  # these begin a second answer, too: 8431, or 8200
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")  # the comma in 1,150
 
 
-def last_line(reply: str) -> str | None:
-    """What a reply says behind its last "ANSWER:", without Markdown, quotes and remarks. None if it says nothing."""
+def last_line(reply: str) -> str:
+    """What a reply says behind its last "ANSWER:"."""
     answers = ANSWER_LINE.findall(reply)
-    if not answers:
-        return None
-    return REMARK.split(answers[-1])[0].strip(" \t\r*_`\"'.") or None
+    return answers[-1] if answers else ""
+
+
+def without_remark(line: str) -> str:
+    """The answer in `line`, without Markdown, quotes and a remark. A second answer stays, so that it can be seen."""
+    return REMARK.split(line, maxsplit=1)[0].strip(" \t\r*_`\"'.")
 
 
 @lru_cache(maxsize=16)  # the same long chat is looked through once for each value
 def plain(text: str) -> str:
-    """`text` without the differences that don't matter: capitals, line breaks, curly quotes, commas in numbers."""
-    return " ".join(THOUSANDS.sub("", text.replace("\u2019", "'")).casefold().split())
+    """`text` without the differences that don't matter: capitals, line breaks, curly quotes, the comma in 1,150, and
+    spaces around "="."""
+    text = THOUSANDS.sub("", text.replace("\u2019", "'"))
+    return " ".join(re.sub(r"\s*=\s*", "=", text).casefold().split())
 
 
 def said(what: str, text: str) -> bool:
     """Whether `text` has `what` as a whole: not in a longer word, and not as a part of a number, a time or a date."""
-    whole = rf"(?<!\w)(?<!\d[.:,-]){re.escape(plain(what))}(?!\w|[.:,]\d)"
-    return re.search(whole, plain(text)) is not None
+    before = r"(?<!\w)(?<!\d[.:,-])"  # no letter or digit right before it, and nothing like "14:" or "2027-"
+    after = r"(?!\w|[.:,]\d)"  # no letter or digit right after it, and nothing like ":12" or ".5"
+    return re.search(before + re.escape(plain(what)) + after, plain(text)) is not None
 
 
 def python(source: str) -> ast.Module | None:

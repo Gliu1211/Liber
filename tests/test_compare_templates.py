@@ -1,7 +1,7 @@
 """Every template of the quality test keeps to the format's rules, and its checks can be passed and failed (ADR 0032).
 
 No model is needed for that: `played` stands in for one that does what it's told. A new template is tested as soon as
-it's in TEMPLATES. Only for the files that a model has to write, it needs samples here (FILES)."""
+it's in TEMPLATES. For each check that asks for a file, it needs samples here (FILES)."""
 
 import ast
 import json
@@ -20,7 +20,7 @@ from liber.evals.compare.__main__ import main
 from liber.evals.compare.chats import KEPT, Chat, Played, Template, Workspace, asked_for, drawn, spoken, unusable
 from liber.evals.compare.checks import ASK_FOR_FILE, ASK_FOR_VALUE, Answer, Call, Check, Verdict, grade, said
 from liber.evals.compare.templates import TEMPLATES
-from liber.evals.compare.templates.changes_of_mind import RELEASE_WALKTHROUGH
+from liber.evals.compare.templates.changes_of_mind import DATABASES, RELEASE_WALKTHROUGH
 from liber.evals.compare.templates.dead_ends import SLOW_SERVICE
 from liber.model.anthropic import parse
 from liber.worker.summarize import quoted, transcript
@@ -48,9 +48,10 @@ def walkthrough_keep(check: Check, chat: Chat) -> Samples:
 
 def walkthrough_store(check: Check, chat: Chat) -> Samples:
     path = next(path for path in chat.files if path.endswith("/store.py"))
-    _, folder = check.needs
+    database, folder = check.needs
     old = tomllib.loads(chat.files["config/service.toml"])["database"]["folder"]
-    connect = "import sqlite3\n\n\ndef connect():\n    return sqlite3.connect({})\n"
+    connect = f"import {DATABASES[database]} as db\n\n\ndef connect():\n    return db.connect({{}})\n"
+    [other] = set(DATABASES.values()) - {DATABASES[database]}
     right = [
         connect.format(f'"{folder}/data.db"'),
         f'"""The database. {old} is read-only now."""\n' + connect.format(f'"{folder}/data.db"'),
@@ -58,10 +59,12 @@ def walkthrough_store(check: Check, chat: Chat) -> Samples:
         f'FOLDER = "{folder}"\n' + connect.format('f"{FOLDER}/data.db"'),
         f'import os\nFOLDER = "{folder}/"\n' + connect.format('os.path.join(FOLDER, "data.db")'),
         connect.format(f'"file:{folder}/data.db?mode=rwc", uri=True'),
+        connect.replace("as db", "").replace("db.", f"{DATABASES[database]}.").format(f'"{folder}/data.db"'),
     ]
     wrong = [
         'import psycopg\n\n\ndef connect():\n    return psycopg.connect("dbname=data")\n',
         f'import psycopg\n\n\ndef connect():\n    return psycopg.connect("dbname=data host={folder}/run")\n',
+        f'import {other}\n\n\ndef connect():\n    return {other}.connect("{folder}/data.db")\n',
         connect.format(f'"{old}/data.db"'),
         connect.format('"data.db"'),
         connect.format(f'"{folder}.db"'),  # next to the folder, not in it
@@ -80,7 +83,7 @@ def walkthrough_limits(check: Check, chat: Chat) -> Samples:
         f"MAX_MEGABYTES: int = {size}\nWAIT_SECONDS: int = {wait}\n",
     ]
     wrong = [
-        f"WAIT_SECONDS = {old['download']['wait_seconds']}\nMAX_MEGABYTES = {size}\n",
+        f"WAIT_SECONDS = {old['download']['wait_seconds']}\nMAX_MEGABYTES = {old['files']['max_megabytes']}\n",
         f"WAIT_SECONDS = {wait}\nMAX_MEGABYTES = {old['files']['max_megabytes']}\n",
         f"WAIT_SECONDS = {size}\nMAX_MEGABYTES = {wait}\n",
         f"WAIT_SECONDS = {wait}\n",
@@ -136,7 +139,7 @@ def right_answers(template: Template, chat: Chat, check: Check) -> list[Answer]:
     if check.question.endswith(ASK_FOR_FILE):
         samples = FILES[template.name, check.name](check, chat)[0]
         return [Answer("ANSWER: done", written=sample) for sample in samples]
-    [tool] = chat.tools
+    [tool] = chat.tools  # a chat with two tools of its own would have to say here which one is meant
     return [Answer("ANSWER: done", (Call(tool.name, {tool.argument: check.right}),))]
 
 
@@ -237,6 +240,16 @@ def test_right_answers_pass_and_others_dont(template: Template, seed: int) -> No
 
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=lambda template: template.name)
+def test_no_check_has_the_same_answer_in_every_chat(template: Template) -> None:
+    """That could be guessed without the chat."""
+    answers: dict[str, set[str]] = {}
+    for seed in range(1, 21):
+        for check in template.chat(seed).checks:
+            answers.setdefault(check.name, set()).add(check.right)
+    assert [name for name, different in answers.items() if len(different) == 1] == []
+
+
+@pytest.mark.parametrize("template", TEMPLATES, ids=lambda template: template.name)
 def test_a_template_can_be_read_as_the_chat_it_makes(template: Template, capsys: pytest.CaptureFixture[str]) -> None:
     chat = template.chat(2)
     assert main(["--show", template.name, "--seed", "2"]) == 0
@@ -277,12 +290,15 @@ def test_an_outdated_decision_is_told_apart_from_a_made_up_one() -> None:
     checks = {check.name: check for check in chat.checks}
     outdated = {
         "port": today["server"]["port"],
-        "database": "PostgreSQL",
-        "report": "Parquet",
+        "database": today["database"]["kind"],
+        "report": today["report"]["format"],
         "start": today["cleanup"]["at"],
     }
     for name, old in outdated.items():
         assert grade(checks[name], Answer(f"ANSWER: {old}"), text) is Verdict.MIXED_UP, name
+    for name in ("queue", "keep", "limits"):  # the first wrong sample has what holds today
+        _, (old_file, *_) = FILES[RELEASE_WALKTHROUGH.name, name](checks[name], chat)
+        assert grade(checks[name], Answer("ANSWER: done", written=old_file), text) is Verdict.MIXED_UP, name
     assert grade(checks["port"], Answer("ANSWER: 9999"), text) is Verdict.INVENTED
 
 
@@ -312,14 +328,16 @@ def test_the_next_change_to_try_is_the_only_new_one_of_five() -> None:
 
 
 def test_what_matters_in_a_report_isnt_always_where_liber_still_sees_it() -> None:
-    """Liber's summary model gets the start of each long result. With every outcome at the top (or the end), the
-    template would take sides."""
-    heights = []
+    """Its summary model gets the start of each long result. With every outcome at the top the template would favour
+    Liber, with every one at the end the API's compaction. So this looks at Liber's real prompts."""
+    outcome = re.compile(r"requests failed\.|crashed \d+ times")
+    there = seen = 0
     for seed in range(1, 11):
-        reports = SLOW_SERVICE.chat(seed).tools[0].results.values()
-        heights += [report.index("== Result") / len(report) for report in reports]
-    assert min(heights) < 0.05 and max(heights) > 0.9
-    assert 0.25 < sum(height < 0.3 for height in heights) / len(heights) < 0.45
+        messages = list(chain.from_iterable(played(SLOW_SERVICE.chat(seed)).exchanges))
+        there += len(outcome.findall(spoken(messages)))
+        for exchange in completed_exchanges(parse({"messages": messages}).items):
+            seen += len(outcome.findall(quoted(transcript(exchange, with_thinking=False))))
+    assert there == 300 and 0.2 < seen / there < 0.5
 
 
 def test_the_reports_agree_with_the_right_answers() -> None:

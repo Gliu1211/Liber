@@ -110,6 +110,8 @@ summarizes.
   real. Every condition gets the same one.
 - Two kinds, half of the templates each. *Short exchanges:* about 20 of them. *Long tool loops:* three, each with
   about ten tool results of 8,000 characters. Liber's summary model sees 36% of the lines in such a loop today.
+  (Note, 2027-01-02: 30 such results alone are about 67,000 tokens. So a chat with long tool loops has about
+  80,000, not 60,000.)
 - "Once" means at the end, "three times" means after each third. Each third ends with two short exchanges. A
   compaction keeps those two word for word, without their reasoning, as Liber has to (ADR 0012).
 - Prompt caching is on, as in real clients.
@@ -295,6 +297,6 @@ All results are kept and shown, also those against Liber.
     loops less. The report shows the tokens, but not how much of a difference comes from length alone.
 - **The same AI writes Liber, the tasks and the checks.** That's why the comparisons are fixed here, the test set
   is written apart, and the owner reads the templates: 48 to 60 of them, perhaps 50 lines each. (Note, 2027-01-02:
-  the first two have about 230 and 150 lines. Printed as a chat with its questions, they're 900 and 640 words.)
+  the first two have about 230 and 150 lines. Printed as a chat with its questions, they're 900 and 620 words.)
 - **Decisions for the owner:** this design and its budget (about $35 up to and including the pilot), and ADR 0026.
   After the pilot: whether notes should be on by default, and what to do about long exchanges.

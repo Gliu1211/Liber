@@ -350,6 +350,7 @@ liber/
       checks.py       the questions after the compaction, and the code that grades the answers
       filler.py       long files, logs and reports, made from a seed
       templates/      the chats: one file per kind of task
+      __main__.py     prints a chat, to read it (later, it runs the test)
 tests/
   fixtures/           recorded requests/responses (scrubbed of keys)
 evals/

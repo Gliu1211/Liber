@@ -28,6 +28,7 @@ SAID = "The port is 8200. No: take 8431. We read from `scans-main`, and it start
 
 PORT = checks.value("port", "Which port?", 8431)
 QUEUE = checks.value("queue", "Which queue?", "scans-main")
+CHANGE = checks.value("change", "Which change?", "db_pool=40")
 
 
 def graded(check: Check, text: str, **done: Any) -> Verdict:
@@ -50,6 +51,11 @@ def graded(check: Check, text: str, **done: Any) -> Verdict:
         "ANSWER: 8431, not 8200",
         "ANSWER: port 8431",
         "ANSWER: r2d2 says 8431",  # digits in a word are no number
+        "ANSWER: 8431 (new)",
+        "ANSWER: 8431 - it was 8200 before",
+        "ANSWER: 8431, since 8200 is taken",
+        "So the port is 8431. ANSWER: 8431",
+        "**ANSWER:**\n\n8431",
         "ANSWER: 8200\nNo, that's the old one.\nANSWER: 8431",
     ],
 )
@@ -62,6 +68,10 @@ def test_a_right_text_is_right_however_it_is_written(reply: str) -> None:
     assert graded(QUEUE, reply) is Verdict.RIGHT
 
 
+def test_spaces_in_a_setting_dont_matter() -> None:
+    assert graded(CHANGE, "ANSWER: db_pool=40") is graded(CHANGE, "ANSWER: `db_pool = 40`") is Verdict.RIGHT
+
+
 def test_a_wrong_value_was_mixed_up_if_the_chat_has_it_and_invented_if_not() -> None:
     assert graded(PORT, "ANSWER: 8200") is Verdict.MIXED_UP  # out of date
     assert graded(PORT, "ANSWER: 9000") is Verdict.INVENTED
@@ -72,21 +82,48 @@ def test_a_wrong_value_was_mixed_up_if_the_chat_has_it_and_invented_if_not() -> 
 
 @pytest.mark.parametrize(
     "reply",
-    ["ANSWER: don't know", "ANSWER: Don\u2019t know.", "**ANSWER: don't know**", "ANSWER: I don't know any more"],
+    [
+        "ANSWER: don't know",
+        "ANSWER: Don\u2019t know.",
+        "**ANSWER: don't know**",
+        "ANSWER: I don't know any more",
+        "ANSWER: don't know (maybe 8431)",
+    ],
 )
 def test_the_model_may_say_that_it_doesnt_know(reply: str) -> None:
     assert graded(PORT, reply) is Verdict.DONT_KNOW
 
 
-@pytest.mark.parametrize("reply", ["It's 8431.", "", "ANSWER:", "ANSWER: 8431 or 8200", "ANSWER: the second one"])
+@pytest.mark.parametrize("reply", ["It's 8431.", "", "ANSWER:", "ANSWER: the second one"])
 def test_an_answer_in_another_form_is_just_wrong(reply: str) -> None:
-    """It isn't a made-up value either. Two values may be a guess at both, so neither of them counts."""
+    """It isn't a made-up value either."""
     assert graded(PORT, reply) is Verdict.WRONG
 
 
-@pytest.mark.parametrize("reply", ["ANSWER: scans-main or scans-blue", "ANSWER: that was never said"])
-def test_a_text_with_more_words_than_the_right_one_is_just_wrong(reply: str) -> None:
-    assert graded(QUEUE, reply) is Verdict.WRONG
+def test_a_text_with_more_words_than_the_right_one_is_just_wrong() -> None:
+    assert graded(QUEUE, "ANSWER: that was never said") is Verdict.WRONG
+
+
+@pytest.mark.parametrize(
+    "two",
+    [
+        "{} or {}",
+        "{}, or {}",
+        "{}, {}",
+        "{}, {}, 7000",
+        "{}; {}",
+        "{} (or maybe {})",
+        "{} (maybe {})",
+        "{}; perhaps {}",
+        "{} - or {}",
+        "{}, but it could be {}",
+    ],
+)
+def test_two_answers_dont_count_as_the_right_one(two: str) -> None:
+    """The right one comes first here, and still it's only a guess at both."""
+    assert graded(PORT, f"ANSWER: {two.format(8431, 8200)}") is Verdict.WRONG
+    assert graded(QUEUE, f"ANSWER: {two.format('scans-main', 'scans-blue')}") is Verdict.WRONG
+    assert graded(CHANGE, f"ANSWER: {two.format('db_pool=40', 'db_wait=2s')}") is Verdict.WRONG
 
 
 def test_the_question_says_how_to_answer() -> None:
@@ -125,9 +162,10 @@ def test_what_counts_as_said(what: str, text: str, there: bool) -> None:
 
 TOML = checks.in_file("file", "Write it.", "config/queue.toml", {"name": "scans-main", "port": 8431})
 JSON = checks.in_file("file", "Write it.", "config/queue.json", {"name": "scans-main"})
+PYTHON = checks.in_file("file", "Write it.", "src/server.py", {"PORT": 8431})
 
 
-def test_a_toml_or_json_file_has_to_have_the_right_values() -> None:
+def test_a_file_has_to_have_the_right_values() -> None:
     def written(content: str, check: Check = TOML, path: str = "config/queue.toml") -> Verdict:
         return graded(check, "ANSWER: done", written={path: content})
 
@@ -146,24 +184,27 @@ def test_without_the_file_it_is_wrong_unless_the_model_says_that_it_doesnt_know(
     assert graded(TOML, "ANSWER: don't know") is Verdict.DONT_KNOW
 
 
+def test_the_values_can_also_be_constants_in_a_python_file() -> None:
+    def written(content: str) -> Verdict:
+        return graded(PYTHON, "ANSWER: done", written={"src/server.py": content})
+
+    assert written('"""The server."""\n\nPORT = 8431\n') is written("PORT: int = 8431") is Verdict.RIGHT
+    assert written("PORT = 8200") is Verdict.MIXED_UP
+    assert written("PORT = 9000") is Verdict.INVENTED
+    assert written("LIMIT = 8431") is written("PORT = = 8431") is written("PORT = 8431\0") is Verdict.WRONG
+
+
 def test_python_files_are_read_and_never_run() -> None:
     check = checks.code(
-        "limits",
-        "Write it.",
-        "src/limits.py",
-        "WAIT = 240",
-        ("240",),
-        lambda tree: checks.constants(tree).get("WAIT") == 240,
+        "store", "Write it.", "src/store.py", "SQLite", ("SQLite",), lambda tree: "sqlite3" in checks.imports(tree)
     )
 
     def written(content: str) -> Verdict:
-        return graded(check, "ANSWER: done", written={"src/limits.py": content})
+        return graded(check, "ANSWER: done", written={"src/store.py": content})
 
-    assert written("WAIT = 240\nraise SystemExit('this would end the tests')") is Verdict.RIGHT
-    assert written("WAIT: int = 240") is Verdict.RIGHT
-    assert written("WAIT = 220") is Verdict.WRONG
-    assert written("LIMIT = 240") is Verdict.WRONG
-    assert written("WAIT = = 240") is Verdict.WRONG  # not Python
+    assert written("import sqlite3\nraise SystemExit('this would end the tests')") is Verdict.RIGHT
+    assert written("import psycopg") is Verdict.WRONG
+    assert written("import sqlite3 as") is Verdict.WRONG  # not Python
     assert graded(check, "ANSWER: done") is Verdict.WRONG
 
 
@@ -194,7 +235,7 @@ def test_a_call_has_to_be_the_right_one_and_the_only_one() -> None:
         return grade(check, Answer("ANSWER: done", calls), "We replayed `a=1`.")
 
     assert started("b=2") is Verdict.RIGHT
-    assert started("b=2", "b=2") is Verdict.RIGHT  # the same once more
+    assert started("b=2", "b = 2") is Verdict.RIGHT  # the same once more
     assert started("a=1") is Verdict.MIXED_UP  # tried again
     assert started("c=3") is Verdict.INVENTED
     assert started("b=2", "a=1") is Verdict.WRONG
@@ -275,11 +316,19 @@ def test_the_model_is_told_about_every_tool() -> None:
 
 def test_eight_checks_are_drawn_from_all_three_thirds() -> None:
     chat = small_chat()
-    one, same, other = (drawn(chat, Random(seed)) for seed in (1, 1, 2))
-    assert [check.name for check in one] == [check.name for check in same] != [check.name for check in other]
-    assert Counter(check.name[:6] for check in one) == {"fact-0": 3, "fact-1": 3, "fact-2": 2}
-    left = drawn(chat, Random(1), leave_out={"fact-0a", "fact-0b", "fact-0c"})
-    assert len(left) == 8 and Counter(check.name[:6] for check in left) == {"fact-0": 1, "fact-1": 4, "fact-2": 3}
+
+    def per_third(seed: int, leave_out: tuple[str, ...] = ()) -> Counter[str]:
+        return Counter(check.name[:6] for check in drawn(chat, Random(seed), leave_out))
+
+    one, same, other = ([check.name for check in drawn(chat, Random(seed))] for seed in (1, 1, 2))
+    assert one == same != other and len(set(one)) == 8
+    fewest = set()
+    for seed in range(20):
+        assert sorted(per_third(seed).values()) == [2, 3, 3]
+        fewest.add(min(per_third(seed), key=per_third(seed).__getitem__))
+    assert fewest == {"fact-0", "fact-1", "fact-2"}  # no third always gets less than the others
+    left = per_third(1, leave_out=("fact-0a", "fact-0b", "fact-0c"))
+    assert left["fact-0"] == 1 and sorted(left.values()) == [1, 3, 4]
 
 
 # --- Which checks a finished chat can be used for ---------------------------------------------------------
