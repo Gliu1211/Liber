@@ -1217,3 +1217,35 @@ Template:
   - Then two new readers went over the corrected version, and a third one over what they found: 6 more small changes. One of them: "everything else rests on the docs" wasn't true for other models, because the docs don't say what Liber's setting does there.
 - make check: all its parts pass, run side by side: format, lint, types, 1,206 tests on Windows (2 skipped), Tier 1 gate (baseline untouched).
 - Next step: step 1 of ADR 0033 (the check of the summary prompts) and step 2 of ADR 0032 (templates for the test chats), each as its own PR, and the follow-ups above. All are the owner's to start. Still open for the owner: the decision on ADR 0026.
+
+## 2027-01-02 — The first two test chats of the larger quality test (ADR 0032, step 2)
+- Done, as the owner asked: the format of the test chats, the code that grades the answers, and the first two templates, all in `liber/evals/compare/` (new). It's offline and free. Nothing that runs in a session changed.
+  - **`release_walkthrough`** (changes of mind; 21 short exchanges): user and model go through a project file by file before its release. On the way, the user says what changes, and some of it changes again later. The files only say what holds today, so reading them again gives an old answer. 12 questions, of which eight are drawn.
+  - **`slow_service`** (dead ends; three exchanges with ten tool results each, and six short ones): 30 settings are tried to make a slow service faster. One helps in each part, one helps but makes requests fail, one crashes the service, and the rest do nothing or make it slower. 15 questions, for example to start one more try, with one new change among four old ones.
+  - **Grading:** an answer is right, "don't know", or wrong. A wrong value that the chat has somewhere is counted apart from an invented one. Files that the model writes are only parsed, never run.
+- **To read one:** `uv run python -m liber.evals.compare --show release_walkthrough` (or `slow_service`) prints the user's side, and each question with its right answer. `--seed 2` gives another chat, `--full` adds the files and the tools' results.
+- Decisions:
+  - That command isn't in the ADR. A template has about 150 or 230 lines of code, not the 50 that the ADR guessed, and the owner wants to read 48 to 60 of them. As a chat, one has 620 or 900 words.
+  - In `slow_service`, the result stands at a random place in each report. Of a long tool result, Liber's summary model only gets the start: 35% here, or 23% if the model writes something before each call. Either way, it sees 3 in 10 of the results. With all results at the top the template would favour Liber, with all of them at the end the API's compaction.
+  - The model writes its side of a chat freely. So it can skip a file, or repeat an old decision in the last two exchanges, which every compaction keeps. `unusable` finds the questions that this spoils, so that they aren't drawn.
+  - The tests check the rules for every template in the list, each with four seeds. So a new template is tested as soon as it's in the list. Only for questions that ask for a file, it needs right and wrong samples.
+- **Size and price:** about 47,000 and 67,000 tokens per chat, before the model writes anything. That's an estimate: an old public tokenizer, corrected by the real counts of Tier 2's runs. So the long chats are larger than the ADR's "about 60,000": 30 results of 8,000 characters don't fit into that. They keep that length, because such loops are what this kind of chat is about. By the ADR's own calculation, the whole test then costs about $111 to $142, not $105 to $135. The first run (step 5) will show the real numbers.
+- How it was checked, all offline:
+  - Graders, format and templates were broken on purpose in 81 ways, one at a time. The tests notice all of them.
+  - The same seed gives the same chats on Python 3.11.9 (the owner's version, but on Linux), 3.11.18 and 3.13.
+  - Both chats went through Liber's real request path, with made-up replies and summaries, and were compacted after each third. Each time, the last two exchanges stayed word for word, and a question could be asked afterwards.
+- Review: independent reviewer run, twice. It answered 63 questions from the chats, all of them right (but it had read the templates before), and tried replies that a real model might give. Fixed:
+  - **Two answers counted as a right one** if the right one came first: "8482, or 8855", "Ines, Jonas". The first fix had holes of its own: "8482 (I don't know why it changed)" became "don't know". Now the question says that nothing else belongs in the answer line. If a model adds something all the same, a remark is fine ("8482, not 8855"), and a second answer isn't. Tried with about 350 made-up replies; a few odd ones still get through, such as "8482, otherwise 8855".
+  - In `release_walkthrough`, the user said how long files are kept, and the config file said something else. It sounded like a contradiction, and a model might have pointed it out. Now it's clear that the user means the time after the release.
+  - Two questions had the same answer in every chat (SQLite and Excel), so they could be guessed. The seed decides them now, and a test checks that for every template.
+  - Old values in `limits.py` were just wrong, not "mixed up".
+  - Right answers in a slightly other form were wrong: "ANSWER:" in the middle of a line or with the value in the next one, `db_pool = 40` with spaces.
+  - The last third always got two of the eight questions, and the others three. Now it's random which one gets two.
+  - Not changed: answers in another form than the question asks for, such as "02:40 UTC" for HH:MM, stay wrong. If the first run shows that real models do that, the saved answers can be graded again for free.
+- **Not known yet:**
+  - Whether the questions are too easy or too hard. Only real answers show that: the first run, and then the pilot (step 6).
+  - For step 4: "checks whose answer is still in the context" (the ADR's evidence retention) will look too good for `slow_service`. The user lists the settings, so a summary can still have their names and not say any more how they went.
+  - "A wrong result of a calculation is just wrong" (ADR 0032) isn't built. It comes with the first template that has a calculation ("Reasons", step 6).
+  - Not run on Windows yet.
+- make check: all its parts pass, run side by side: format, lint, types, 1,365 tests, Tier 1 gate (baseline untouched).
+- Next step: step 3 of ADR 0032 (the conditions), and step 1 of ADR 0033 (the check of the summary prompts), each as its own PR. Both are the owner's to start. ADR 0033's steps 1 to 3 come before ADR 0032's pilot. Still open for the owner: the decision on ADR 0026, which two of the conditions need.
