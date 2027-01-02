@@ -418,6 +418,29 @@ Anthropic changes the caching rules.
 - However it ends, it saves a report in `evals/results/`, which git ignores.
 - It never runs in CI.
 
+### Checking the summary prompts (costs about 10 cents)
+
+```bash
+uv run python -m liber.evals.summaries --live
+```
+
+Has the summary model write 360 summaries through the worker's own call: 36 made-up exchanges, ten times each.
+Code then reads them and counts ([ADR 0033](docs/decisions/0033-what-a-summary-must-keep.md)):
+- how many say what a word such as "it" means, where one of the two exchanges before names it. With today's prompt
+  that's hardly possible, because the summary model sees only the exchange itself;
+- how many say that something wasn't given, or isn't known;
+- how long they are;
+- how many have every figure of the tool output that a bare "yes" or "no" rests on.
+
+The report puts the counts next to the marks of the ADR. Those are for the prompts it plans. A run with today's
+prompt isn't expected to reach them: it gives the numbers to compare with.
+
+- It needs an Anthropic API key, from `ANTHROPIC_API_KEY` or typed in when it asks. The key is only sent to the
+  API.
+- It takes a few minutes, and longer if the API limits how many requests you may send per minute. Ctrl+C stops it.
+- However it ends, it saves a report and all the summaries in `evals/results/`, which git ignores.
+- It never runs in CI.
+
 ## Privacy
 
 - Liber binds to `127.0.0.1` by default and sends nothing anywhere except the upstream API the
