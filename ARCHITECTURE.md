@@ -86,7 +86,7 @@ Model APIs are stateless: the client resends the **entire** conversation on ever
 ### D10 — Summaries and topics via a cheap model in the background worker · Provisional
 - Summarizer and topic labeler use a small, cheap model (configurable). They run **ahead of time**, so the request path never waits on an LLM.
 - v1 topic map = LLM labels per item batch. Embedding clustering is a later option.
-- **Accepted, not built yet** ([ADR 0033](docs/decisions/0033-what-a-summary-must-keep.md)): a summary says what words like "it" stand for, from what was said just before its exchange, and keeps the figures behind an answer. A check of the summary prompts comes first.
+- **Accepted, not built yet** ([ADR 0033](docs/decisions/0033-what-a-summary-must-keep.md)): a summary says what words like "it" stand for, from what was said just before its exchange, and keeps the figures behind an answer. A check of the summary prompts comes first, and it's built (step 1, §12).
 
 ### D11 — Dashboard: FastAPI + Jinja + HTMX · Provisional
 - Keeps the whole project in Python with minimal frontend tooling. A richer topic-map visualization can be added later.
@@ -292,6 +292,12 @@ Results are written to `evals/results/latest.json` and compared to the committed
 - **The paid check** (`--live`, `liber/evals/cost_check.py`; the owner runs it): about 40 real requests, in a chat that goes on from the same point without Liber and through Liber with two plans. It passes if what the calculator says is read and saved is within 500 tokens of what the API charges for, for every request.
 - It's not a gate: CI runs its tests only.
 
+### The summary prompts ([ADR 0033](docs/decisions/0033-what-a-summary-must-keep.md))
+- Tier 2 shows what a chat is worth after it was summarized, but not which words of a prompt made the difference. `liber/evals/summaries.py --live` looks at the summaries themselves. 36 made-up exchanges (`summary_cases.py`) go through the worker's own call, ten times each, and code reads the summaries. The owner runs it, for about 10 cents.
+- **What it counts:** the summaries that say what a word such as "it" means, those that say something wasn't given, those with every figure of the tool output that a bare "yes" or "no" rests on, and how long they are.
+- **The marks** are fixed in the ADR, for the prompts of its steps 2 and 3. A run with today's prompt only gives the numbers to compare with. For that, the exchanges have to stay as they are, and a test holds them.
+- It's not a gate: CI runs its tests only.
+
 ### Tracing and diagnosis
 - Every plan application and compaction decision is logged with before/after token counts, the plan version, and the validator result; Langfuse export is optional.
 - When an eval regresses, the PR (or an issue) includes a short diagnosis: which fixture failed, which trace shows why, and what the fix changes.
@@ -340,6 +346,8 @@ liber/
     prompt_cache.py   the provider's caching rules: what a request reads and saves (§12, ADR 0030)
     cost.py           what scripted chats cost with prompt caching, with Liber and without (§12)
     cost_check.py     the same rules checked against the real API; the owner runs it (§12)
+    summaries.py      how good the summary prompts are; the owner runs it (§12, ADR 0033)
+    summary_cases.py  the 36 exchanges for that
 tests/
   fixtures/           recorded requests/responses (scrubbed of keys)
 evals/

@@ -1217,3 +1217,30 @@ Template:
   - Then two new readers went over the corrected version, and a third one over what they found: 6 more small changes. One of them: "everything else rests on the docs" wasn't true for other models, because the docs don't say what Liber's setting does there.
 - make check: all its parts pass, run side by side: format, lint, types, 1,206 tests on Windows (2 skipped), Tier 1 gate (baseline untouched).
 - Next step: step 1 of ADR 0033 (the check of the summary prompts) and step 2 of ADR 0032 (templates for the test chats), each as its own PR, and the follow-ups above. All are the owner's to start. Still open for the owner: the decision on ADR 0026.
+
+## 2027-01-02 — The check of the summary prompts is built (ADR 0033, step 1). The owner has to run it
+- Done, as the owner asked: `uv run python -m liber.evals.summaries --live` (about 10 cents). **It hasn't been run yet,** so there are no numbers. The prompts themselves haven't changed.
+- How it works:
+  - 36 made-up exchanges go through the worker's own call (`summarize`, Haiku 5.5, reasoning off), ten times each, six at a time. `liber/evals/summary_cases.py` has them: the trial's 24, word for word (compared with what the trial sent), and the 12 new ones that the ADR describes.
+  - Code reads each summary (`liber/evals/summaries.py`): does it say what "it" means, does it say that something wasn't given, and which figures of the tool output are lost?
+  - The report has the counts next to the ADR's marks, what was counted for each exchange, and one summary of each. All 360 summaries are saved beside it, so that they can be read again for free.
+- **Can the code be trusted to read summaries?** Mostly, and it can be checked:
+  - "Says that something wasn't given" means: the summary says that it lacks a name, a value, a reason or "further details". That counts even if it's true. The rule is in the code, with examples.
+  - It was made with 132 summaries that were read and labelled first (48 by the worker in Tier 2, 84 from the trial), and finds the same 54 that say it. That's no test on new ones, so it was also tried on others. 40 of the worker's 45 summaries of "should we page the database team?" say it, and it first found only 32 of them. One pattern was widened, and now it finds the 40.
+  - Lost figures: in the 45 summaries of the pool exchange from Tier 2, it finds the request rate lost in the same 21 as reading them does. Up to 2026-12-30 that's 19 of 42, the number in the ADR.
+  - Its limits: Haiku may find other words. The report shows the words that counted, and all summaries are saved, so the others can be read, too. And another number of about the same size can hide a loss.
+- Decisions on the way:
+  - Words are counted over the topic and the summary, because both end up in the chat.
+  - The figures are those that only the tool output has, as the ADR means them. What stands in the question isn't checked. (The trial also looked for the 15 minutes in the question of `slo`.)
+  - The mark for "at most 2 of 90 name something" isn't in the report yet. It's about the field `refers_to`, which comes with step 2.
+  - The command fails (exit code 1) only if summaries are missing, not if a mark isn't reached: today's prompt isn't expected to reach them.
+  - It tries longer than the worker if the API is busy (8 times instead of 4), so that a limit per minute doesn't end a run that has cost money.
+- Review: three independent reviewers (the change, the reading of summaries, the exchanges), and a fourth that checked their 16 findings. All were real, and 10 led to a change. The most important ones:
+  - In two of the new exchanges, an honest answer would have counted as a mistake: "the other staging host" was right, although nobody could know its name. Now nothing just before describes what is meant.
+  - Two others ended with something still open. A correct "there's no answer yet" would have counted as "it wasn't given".
+  - The code missed 8 of 40 in the summaries it hadn't seen, and it counted harmless ones such as "no other files were discussed".
+  - The test that keeps the exchanges as they are didn't look at the names and figures that decide the counts.
+  - A last reading of the corrected version, by a fresh reviewer, found nothing more.
+- Can the tests fail? The code was broken in 24 ways, one at a time. They noticed 23. The 24th changed nothing, and that half line is gone.
+- make check: all its parts pass, run side by side: format, lint, types, 1,354 tests on Windows (2 skipped), Tier 1 gate (baseline untouched).
+- Next step: the owner runs the check and shares `evals/results/summaries-*.md`. Then step 2 of ADR 0033 (what "it" means), which is the owner's to start. The other open points are in the entry before this one.
